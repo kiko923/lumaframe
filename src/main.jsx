@@ -180,6 +180,7 @@ function Canvas({ selected, results, busy, onSelect, onOpenFolder, onReveal, onL
 
 function App() {
   const [draft, setDraft] = useState(() => defaults(''));
+  const [defaultOutputDir, setDefaultOutputDir] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
@@ -223,6 +224,7 @@ function App() {
     });
     api.load().then(value => {
       setDraft(value.draft);
+      setDefaultOutputDir(value.defaultOutputDir);
       setHasKey(value.hasKey);
       setNotice(value.warning);
       setLoaded(true);
@@ -394,16 +396,22 @@ function App() {
                 <Field label="并发数"><input type="number" min="1" max="50" value={draft.concurrency} onChange={update('concurrency')} /></Field>
               </div>
               <Field label="输出目录">
-                <span className="folder-field"><input value={draft.outputDir} title={draft.outputDir} onChange={update('outputDir')} />
+                <span className="folder-field"><input value={draft.outputDir} placeholder={defaultOutputDir}
+                  title={draft.outputDir || defaultOutputDir} onChange={update('outputDir')} />
                   <IconButton icon={FolderOpen} label="选择输出目录" onClick={() => action(async () => {
-                    const folder = await api.chooseFolder();
+                    const folder = await api.chooseFolder(draft.outputDir);
                     if (folder) setDraft(value => ({ ...value, outputDir: folder }));
                   })} /></span>
               </Field>
-              <button type="button" className="quiet-button save-draft" onClick={() => action(async () => {
-                await api.save(draft);
-                setNotice('参数已保存');
-              })}><ArrowDownRight size={15} /> 保存参数</button>
+              <div className="folder-actions">
+                <button type="button" className="quiet-button" onClick={() => action(async () => {
+                  await api.save(draft);
+                  setNotice('参数已保存');
+                })}><ArrowDownRight size={15} /> 保存参数</button>
+                {draft.outputDir.trim() ? <button type="button" className="quiet-button"
+                  onClick={() => setDraft(value => ({ ...value, outputDir: '' }))}>使用安装目录</button>
+                  : <p className="field-note">默认使用安装目录</p>}
+              </div>
             </section>
           </fieldset>
           <div className="compose-actions">

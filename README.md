@@ -13,7 +13,9 @@ LumaFrame 是使用 Electron、React 和 Vite 构建的 Windows 图像工作台�
 
 图片会在每个请求成功后立即保存，并出现在本批预览中。可点击 **停止队列** 跳过尚未发送的请求，正在运行的请求会继续完成。窗口状态栏显示请求进度、成功和失败数量以及平均耗时，具体错误记录在 **运行日志**。
 
-默认输出目录为 Windows 当前用户的“图片”文件夹下的 `LumaFrame`。配置保存在 `%APPDATA%\LumaFrame\settings.json`，API Key 由 Windows 加密。
+默认直接将图片保存到 `LumaFrame.exe` 所在的安装目录。从源码启动时默认保存到项目目录。可以在 **输出目录** 中输入路径或选择文件夹，点击 **保存参数** 后下次启动仍会使用该路径。点击 **使用安装目录** 恢复默认。
+
+配置保存在 `%APPDATA%\LumaFrame\settings.json`，API Key 由 Windows 加密。
 
 ## 从源码运行
 

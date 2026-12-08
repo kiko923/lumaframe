@@ -149,7 +149,8 @@ svg { flex: none; }
 .field-note { color: var(--muted); font-size: 12px; line-height: 1.55; margin-top: 8px; }
 .password-field input, .folder-field input { padding-right: 43px; }
 .password-field .icon-button, .folder-field .icon-button { position: absolute; inset: 2px 2px 2px auto; min-height: 0; border: none; background: transparent; }
-.save-draft { justify-self: start; }
+.folder-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.folder-actions .field-note { margin: 0; }
 .reference-field { display: flex; align-items: center; gap: 5px; margin-bottom: 14px; }
 .reference-button {
   display: flex;

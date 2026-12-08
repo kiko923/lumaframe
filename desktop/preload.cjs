@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('studio', {
   listModels: () => invoke('models:list'),
   save: (draft, key) => invoke('settings:save', draft, key),
   importLegacy: () => invoke('settings:import'),
-  chooseFolder: () => invoke('dialog:folder'),
+  chooseFolder: folder => invoke('dialog:folder', folder),
   chooseReference: () => invoke('dialog:reference'),
   openFolder: folder => invoke('files:folder', folder),
   revealImage: id => invoke('files:reveal', id),

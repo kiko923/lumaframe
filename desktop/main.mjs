@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, net, protocol, safeStorage, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaults, readDraft, validateJob } from '../shared/settings.mjs';
@@ -42,7 +43,11 @@ function emit(event) {
   if (window && !window.isDestroyed()) window.webContents.send('batch:event', event);
 }
 
-function installHandlers(initial) {
+function installHandlers(initial, defaultOutputDir) {
+  function resolveOutputDir(folder) {
+    return typeof folder === 'string' && folder.trim() ? path.resolve(folder.trim()) : defaultOutputDir;
+  }
+
   protocol.handle('lumaframe', async request => {
     const url = new URL(request.url);
     const image = url.hostname === 'images' && paths.get(url.pathname.slice(1));
@@ -58,7 +63,7 @@ function installHandlers(initial) {
     return net.fetch(pathToFileURL(image.file).href);
   });
 
-  handle('settings:get', () => settings.get());
+  handle('settings:get', () => ({ ...settings.get(), defaultOutputDir }));
   handle('settings:reveal-key', () => settings.key());
   handle('models:list', async () => {
     const key = settings.key();
@@ -83,8 +88,10 @@ function installHandlers(initial) {
     return settings.save(legacy.draft, legacy.apiKey || undefined);
   });
 
-  handle('dialog:folder', async () => {
-    const { filePaths } = await dialog.showOpenDialog(window, { properties: ['openDirectory', 'createDirectory'] });
+  handle('dialog:folder', async folder => {
+    const { filePaths } = await dialog.showOpenDialog(window, {
+      defaultPath: resolveOutputDir(folder), properties: ['openDirectory', 'createDirectory'],
+    });
     return filePaths[0];
   });
   handle('dialog:reference', async () => {
@@ -102,8 +109,7 @@ function installHandlers(initial) {
   });
 
   handle('files:folder', async folder => {
-    if (typeof folder !== 'string' || !folder.trim()) throw new Error('请选择输出目录');
-    const target = path.resolve(folder.trim());
+    const target = resolveOutputDir(folder);
     try {
       if (!(await stat(target)).isDirectory()) throw new Error();
     } catch {
@@ -123,7 +129,7 @@ function installHandlers(initial) {
     preparing = true;
     try {
       const clean = readDraft(draft, initial);
-      const job = validateJob(clean);
+      const job = validateJob({ ...clean, outputDir: resolveOutputDir(clean.outputDir) });
       const key = settings.key();
       if (!key) throw new Error('请先在连接设置中保存 API Key');
       let reference;
@@ -132,8 +138,12 @@ function installHandlers(initial) {
         if (!file) throw new Error('请先选择输入图片');
         reference = await readReference(file);
       }
-      job.outputDir = path.resolve(job.outputDir);
-      await mkdir(job.outputDir, { recursive: true });
+      try {
+        await mkdir(job.outputDir, { recursive: true });
+        await access(job.outputDir, constants.W_OK);
+      } catch {
+        throw new Error('无法写入输出目录，请选择有写入权限的文件夹');
+      }
       settings.save(clean);
       for (const id of paths.keys()) {
         if (id !== referenceId) paths.delete(id);
@@ -183,9 +193,10 @@ if (!app.requestSingleInstanceLock()) {
     window?.focus();
   });
   app.whenReady().then(() => {
-    const initial = defaults(path.join(app.getPath('pictures'), 'LumaFrame'));
+    const initial = defaults('');
+    const defaultOutputDir = app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath();
     settings = createSettings(path.join(app.getPath('userData'), 'settings.json'), initial, safeStorage);
-    installHandlers(initial);
+    installHandlers(initial, defaultOutputDir);
     createWindow();
   });
   app.on('window-all-closed', () => app.quit());

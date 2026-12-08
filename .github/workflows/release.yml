@@ -1,0 +1,74 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+
+jobs:
+  build:
+    name: Test and build Windows x64 installer
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      installer: ${{ steps.package.outputs.installer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Check package version
+        id: package
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME must match package.json version v$version."
+          }
+          "installer=LumaFrame-$version-Windows-x64-Setup.exe" >> $env:GITHUB_OUTPUT
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist:win
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: LumaFrame-Windows-x64
+          path: release/${{ steps.package.outputs.installer }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: LumaFrame-Windows-x64
+          path: installer
+
+      - name: Create release with Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INSTALLER: ${{ needs.build.outputs.installer }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "installer/$INSTALLER" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

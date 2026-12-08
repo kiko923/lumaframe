@@ -48,12 +48,14 @@ test('已有 JSON 保留参数，连接成功后才持久化端点和加密密�
     },
   };
   const file = path.join(directory, 'settings.json');
-  await writeFile(file, JSON.stringify({ draft: { prompt: '第一行\n第二行', count: '12', outputDir: directory } }));
+  await writeFile(file, JSON.stringify({
+    draft: { prompt: '第一行\n第二行', count: '12', partialImages: '3', outputDir: directory },
+  }));
   const store = createSettings(file, initial, encryption);
   assert.equal(store.get().apiEndpoint, 'https://moonup.dev/v1');
   assert.equal(store.get().draft.prompt, '第一行\n第二行');
   assert.equal(store.get().draft.count, '12');
-  assert.equal(store.get().draft.partialImages, '0');
+  assert.equal(Object.hasOwn(store.get().draft, 'partialImages'), false);
   const connection = await store.saveConnection(`${url}/gateway/`, 'sample-key');
   assert.equal(connection.apiEndpoint, `${url}/gateway/v1`);
   assert.deepEqual(connection.models, ['gpt-image-2.6-flare']);
@@ -76,30 +78,31 @@ test('文生图使用 JSON 并保存 Base64，图生图使用 multipart 并下�
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     calls.push({ url: request.url, headers: request.headers, body: Buffer.concat(chunks).toString() });
-    if (request.url === '/v1/images/generations') {
+    if (request.url === '/gateway/v1/images/generations') {
       response.end(JSON.stringify({ data: [{ b64_json: image.toString('base64') }] }));
-    } else if (request.url === '/v1/images/edits') {
+    } else if (request.url === '/gateway/v1/images/edits') {
       response.end(JSON.stringify({ data: [{ url: '/image.png' }] }));
     } else {
       response.end(image);
     }
   });
   const job = validateJob(defaults('.'));
-  const generated = await requestImage(job, 'test-key', undefined, url);
+  const generated = await requestImage(job, 'test-key', undefined, url + '/gateway/v1');
   assert.deepEqual(generated.bytes, image);
-  assert.equal(calls[0].url, '/v1/images/generations');
+  assert.equal(calls[0].url, '/gateway/v1/images/generations');
   assert.deepEqual(JSON.parse(calls[0].body), {
     model: job.model, prompt: job.prompt, n: 1, quality: 'auto', output_format: 'png', size: '3840x2160',
   });
 
   const reference = { name: 'reference.png', format: 'png', bytes: image };
-  const edited = await requestImage({ ...job, size: 'auto', format: 'webp', compression: 72 }, 'test-key', reference, url);
+  const edited = await requestImage({ ...job, size: 'auto', format: 'webp', compression: 72 }, 'test-key', reference, url + '/gateway');
   assert.deepEqual(edited.bytes, image);
-  assert.equal(calls[1].url, '/v1/images/edits');
+  assert.equal(calls[1].url, '/gateway/v1/images/edits');
   assert.match(calls[1].headers['content-type'], /^multipart\/form-data/);
   assert.match(calls[1].body, /name="image"; filename="reference.png"/);
   assert.match(calls[1].body, /name="output_compression"\r\n\r\n72/);
   assert.doesNotMatch(calls[1].body, /name="size"/);
+  assert.doesNotMatch(calls[1].body, /name="(?:stream|partial_images)"/);
   assert.equal(calls[2].url, '/image.png');
   assert.equal(calls[2].headers.authorization, 'Bearer test-key');
 });
@@ -169,55 +172,6 @@ test('模型发现区分空结果、无效响应和 HTTP 错误', async context 
   assert.deepEqual(await listImageModels('test-key', url), []);
   await assert.rejects(listImageModels('test-key', url), /模型列表格式无效/);
   await assert.rejects(listImageModels('test-key', url), /401 · Invalid \[已隐藏\]/);
-});
-
-test('流式生成先交付预览，完成后返回最终图并支持自定义 API 路径', async context => {
-  const calls = [];
-  let releaseFinal;
-  const readyForFinal = new Promise(resolve => { releaseFinal = resolve; });
-  const url = await listen(context, async (request, response) => {
-    const body = [];
-    for await (const chunk of request) body.push(chunk);
-    calls.push([request.url, Buffer.concat(body).toString()]);
-    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-    const name = request.url.endsWith('/edits') ? 'image_edit' : 'image_generation';
-    const base64 = image.toString('base64');
-    response.write(`:\r\n\r\nevent: ${name}.partial_image\r\nda`);
-    response.write(`ta: {"b64_json":"${base64}"}\r\n\r\n`);
-    await readyForFinal;
-    response.end(`data: {"type":"${name}.completed","b64_json":"${base64}"}\n\n`);
-  });
-  const job = validateJob({ ...defaults('.'), partialImages: '2' });
-  let preview;
-  const result = await requestImage(job, 'test-key', undefined, `${url}/gateway/v1`, AbortSignal.timeout(3000), item => {
-    preview = item;
-    releaseFinal();
-  });
-  assert.deepEqual(preview.bytes, image);
-  assert.deepEqual(result.bytes, image);
-  assert.equal(calls[0][0], '/gateway/v1/images/generations');
-  assert.equal(JSON.parse(calls[0][1]).stream, true);
-  assert.equal(JSON.parse(calls[0][1]).partial_images, 2);
-
-  const reference = { name: 'image.png', format: 'png', bytes: image };
-  await requestImage(job, 'test-key', reference, `${url}/gateway`);
-  assert.equal(calls[1][0], '/gateway/v1/images/edits');
-  assert.match(calls[1][1], /name="stream"\r\n\r\ntrue/);
-  assert.match(calls[1][1], /name="partial_images"\r\n\r\n2/);
-});
-
-test('流中错误和提前结束不会把预览当成最终图片', async context => {
-  const events = [
-    'event: error\ndata: {"error":{"message":"quota exceeded"}}\n\n',
-    `event: image_generation.partial_image\ndata: {"b64_json":"${image.toString('base64')}"}\n\n`,
-  ];
-  const url = await listen(context, (_request, response) => {
-    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    response.end(events.shift());
-  });
-  const job = validateJob({ ...defaults('.'), partialImages: '1' });
-  await assert.rejects(requestImage(job, 'test-key', undefined, url), /quota exceeded/);
-  await assert.rejects(requestImage(job, 'test-key', undefined, url), /未收到最终图片/);
 });
 
 test('历史跨重启加载，批量删除保留无法移入回收站的记录', async context => {

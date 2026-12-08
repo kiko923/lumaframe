@@ -36,7 +36,6 @@ export function defaults(outputDir) {
     compression: '100',
     count: '1',
     concurrency: '1',
-    partialImages: '0',
     outputDir,
   };
 }
@@ -73,7 +72,6 @@ export function validateJob(draft) {
     ...draft, prompt, model, outputDir, size,
     count: integer(draft.count, 1, 1000, '请求数'),
     concurrency: integer(draft.concurrency, 1, 50, '并发数'),
-    partialImages: integer(draft.partialImages ?? '0', 0, 3, '预览张数'),
     compression: draft.format === 'png' ? 100 : integer(draft.compression, 0, 100, '压缩质量'),
   };
 }

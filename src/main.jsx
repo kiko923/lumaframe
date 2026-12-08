@@ -139,7 +139,7 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
   </dialog>;
 }
 
-function Canvas({ selected, preview, results, busy, onSelect, onCopy, onOpenFolder, onReveal, onLog, logOpen, logs }) {
+function Canvas({ selected, results, busy, onSelect, onCopy, onOpenFolder, onReveal, onLog, logOpen, logs }) {
   const [fit, setFit] = useState(true);
   const [dimensions, setDimensions] = useState(null);
   const thumbnails = useRef(null);
@@ -158,18 +158,15 @@ function Canvas({ selected, preview, results, busy, onSelect, onCopy, onOpenFold
       </div>
     </header>
     <div className="canvas-body">
-      <div className={`viewport ${!preview && selected && !fit ? 'actual-size' : ''}`} tabIndex={selected && !preview ? 0 : undefined}
-        aria-label={selected && !preview ? '图片预览，可按 Ctrl+C 复制' : undefined}
+      <div className={`viewport ${selected && !fit ? 'actual-size' : ''}`} tabIndex={selected ? 0 : undefined}
+        aria-label={selected ? '图片预览，可按 Ctrl+C 复制' : undefined}
         onKeyDown={event => {
-          if (selected && !preview && event.ctrlKey && event.key.toLowerCase() === 'c') {
+          if (selected && event.ctrlKey && event.key.toLowerCase() === 'c') {
             event.preventDefault();
             onCopy(selected);
           }
         }}>
-        {preview ? <>
-          <img className="output-image" src={preview.url} alt={`第 ${preview.task} 张图像的生成预览`} />
-          <div className="preview-status"><LoaderCircle size={14} className="spin" />第 {preview.task} 张 · 流式预览</div>
-        </> : selected ? <img key={selected.id} className="output-image" src={selected.url} alt={selected.name}
+        {selected ? <img key={selected.id} className="output-image" src={selected.url} alt={selected.name}
           onLoad={event => setDimensions({
             id: selected.id, label: `${event.currentTarget.naturalWidth} × ${event.currentTarget.naturalHeight}`,
           })} /> :
@@ -182,7 +179,7 @@ function Canvas({ selected, preview, results, busy, onSelect, onCopy, onOpenFold
             <p>{busy ? '生成完成后，图片会出现在这里。' : '填写提示词并开始生成，结果会显示在这里。'}</p>
           </div>}
       </div>
-      {selected && !preview && <div className="preview-tools">
+      {selected && <div className="preview-tools">
         <span title={selected.name}>{imageDimensions} · {selected.format.toUpperCase()} · {Math.round(selected.bytes / 1024)} KB</span>
         <button type="button" className="quiet-button" onClick={() => onCopy(selected)}><Copy size={15} /> 复制图片</button>
         <button type="button" className="quiet-button" onClick={() => setFit(!fit)}>{fit ? '实际尺寸' : '适应画布'}</button>
@@ -234,7 +231,6 @@ function App() {
   const [logs, setLogs] = useState([]);
   const [logOpen, setLogOpen] = useState(false);
   const [results, setResults] = useState([]);
-  const [preview, setPreview] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
   const form = useRef(null);
   const prompt = useRef(null);
@@ -252,8 +248,6 @@ function App() {
       return;
     }
     const unsubscribe = api.onBatch(event => {
-      if (event.preview) setPreview(event.preview);
-      if (event.clearPreview || event.reset || event.phase === 'finished' || event.phase === 'stopped') setPreview(null);
       if (event.stats) setStats(event.stats);
       if (event.phase) setPhase(event.phase);
       if (event.reset) {
@@ -418,12 +412,6 @@ function App() {
               </div>
               {draft.format !== 'png' && <Field label="压缩质量"><input type="number" min="0" max="100"
                 value={draft.compression} onChange={update('compression')} /></Field>}
-              <Field label="流式预览"><Select value={draft.partialImages} onChange={update('partialImages')}>
-                <option value="0">关闭</option>
-                <option value="1">最多 1 张预览</option>
-                <option value="2">最多 2 张预览</option>
-                <option value="3">最多 3 张预览</option>
-              </Select></Field>
               <details className="custom-size" open={draft.customSize ? true : undefined}>
                 <summary>自定义尺寸 <ChevronDown size={14} /></summary>
                 <Field label="宽 × 高"><input placeholder="例如 1536x1024" value={draft.customSize} onChange={update('customSize')} /></Field>
@@ -468,7 +456,7 @@ function App() {
           </div>
         </form>
       </aside>
-      <Canvas selected={selected} preview={selectedId ? null : preview} results={results} busy={busy} onSelect={setSelectedId}
+      <Canvas selected={selected} results={results} busy={busy} onSelect={setSelectedId}
         onCopy={entry => action(async () => { await copyImage(entry); setNotice('图片已复制，可以粘贴到微信'); })}
         onOpenFolder={() => action(() => api.openFolder(draft.outputDir))}
         onReveal={id => action(() => api.revealImage(id))} onLog={toggleLog} logOpen={logOpen} logs={logs} />

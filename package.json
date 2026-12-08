@@ -1,7 +1,7 @@
 {
   "name": "lumaframe",
   "productName": "LumaFrame",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Image generation and editing workspace for Windows",
   "author": "kiko923",
   "repository": { "type": "git", "url": "https://github.com/kiko923/lumaframe.git" },

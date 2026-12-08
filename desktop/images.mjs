@@ -2,8 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { createInterface } from 'node:readline';
-import { Readable } from 'node:stream';
 
 export const defaultApiEndpoint = 'https://moonup.dev/v1';
 
@@ -126,65 +124,13 @@ function decodeImage(bytes) {
   return { bytes, format };
 }
 
-async function readImageStream(body, type, onPreview) {
-  const input = Readable.fromWeb(body);
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  input.on('error', () => lines.close());
-  let event = '';
-  let data = [];
-  try {
-    for await (const line of lines) {
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-      if (line !== '') continue;
-      const message = data.join('\n');
-      const eventName = event;
-      event = '';
-      data = [];
-      if (!message) continue;
-      if (message === '[DONE]') break;
-      let payload;
-      try {
-        payload = JSON.parse(message);
-      } catch {
-        throw new Error('服务返回了格式无效的流式事件');
-      }
-      const name = payload?.type || eventName;
-      if (name === 'error' || eventName === 'error' || payload?.error) {
-        const detail = payload?.error?.message ?? payload?.message ?? '服务终止了流式生成';
-        throw new Error(String(detail).slice(0, 1000));
-      }
-      if (name === `${type}.completed`) {
-        if (typeof payload.b64_json !== 'string') throw new Error('最终事件缺少图片数据');
-        return decodeImage(Buffer.from(payload.b64_json, 'base64'));
-      }
-      if (name === `${type}.partial_image` && typeof payload.b64_json === 'string') {
-        const bytes = Buffer.from(payload.b64_json, 'base64');
-        const format = imageFormat(bytes);
-        if (format) onPreview?.({ bytes, format });
-      }
-    }
-    if (input.errored) throw input.errored;
-    throw new Error('流式连接已结束，未收到最终图片');
-  } finally {
-    lines.close();
-    input.destroy();
-  }
-}
-
-export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000), onPreview) {
+export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000)) {
   const fields = {
     model: job.model, prompt: job.prompt, n: 1, quality: job.quality, output_format: job.format,
   };
   if (job.size !== 'auto') fields.size = job.size;
   if (job.format !== 'png') fields.output_compression = job.compression;
-  if (job.partialImages) {
-    fields.stream = true;
-    fields.partial_images = job.partialImages;
-  }
-
   const headers = { Authorization: `Bearer ${apiKey}` };
-  if (job.partialImages) headers.Accept = 'text/event-stream, application/json';
   let body;
   if (image) {
     body = new FormData();
@@ -199,10 +145,6 @@ export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpo
     method: 'POST', headers, body, signal,
   });
   if (!response.ok) throw await responseError(response, '生成失败', apiKey);
-  if (response.body && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) {
-    return readImageStream(response.body, image ? 'image_edit' : 'image_generation', onPreview);
-  }
-
   let payload;
   try {
     payload = await response.json();
@@ -231,9 +173,7 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
       let result;
       let errorMessage;
       try {
-        const { bytes, format } = await requestImage(job, apiKey, reference, baseUrl, undefined, preview => {
-          emit({ preview: { ...preview, task } });
-        });
+        const { bytes, format } = await requestImage(job, apiKey, reference, baseUrl);
         const stamp = new Date().toISOString().replace('T', '_').replace(/[:.]/g, '').replace('Z', '');
         const name = `img_${stamp}_${task}_${randomUUID().slice(0, 8)}.${format}`;
         const file = path.join(job.outputDir, name);
@@ -256,7 +196,6 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
           : String(error.message).replaceAll(apiKey, '[已隐藏]');
       }
       stats.running--;
-      if (job.partialImages) emit({ completedPreviewTask: task });
       const phase = stopRequested ? 'stopping' : 'running';
       if (result) {
         update(phase, `#${task} 已保存 · ${result.elapsed.toFixed(1)} 秒 · ${result.name}`, { level: 'success', result });

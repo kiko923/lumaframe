@@ -17,7 +17,6 @@ let settings;
 let history;
 let activeBatch;
 let preparing = false;
-let preview;
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lumaframe', privileges: { standard: true, secure: true, stream: true, corsEnabled: true } },
@@ -61,20 +60,6 @@ function handle(channel, action) {
 
 function emit(event) {
   if (!window || window.isDestroyed()) return;
-  if (event.preview) {
-    preview = { ...event.preview, id: randomUUID() };
-    const { id, task } = preview;
-    window.webContents.send('batch:event', { preview: { id, task, url: `lumaframe://preview/${id}` } });
-    return;
-  }
-  if (event.completedPreviewTask !== undefined) {
-    if (preview?.task === event.completedPreviewTask) {
-      preview = undefined;
-      window.webContents.send('batch:event', { clearPreview: true });
-    }
-    return;
-  }
-  if (event.reset || ['stopped', 'finished'].includes(event.phase)) preview = undefined;
   window.webContents.send('batch:event', event);
 }
 
@@ -85,9 +70,6 @@ function installHandlers(initial, defaultOutputDir) {
 
   protocol.handle('lumaframe', async request => {
     const url = new URL(request.url);
-    if (request.method === 'GET' && url.hostname === 'preview' && preview && url.pathname === `/${preview.id}`) {
-      return new Response(preview.bytes, { headers: { 'Content-Type': `image/${preview.format}`, 'Cache-Control': 'no-store' } });
-    }
     const image = url.hostname === 'images' && imageById(url.pathname.slice(1));
     if (request.method !== 'GET' || !image) return new Response(null, { status: 404 });
     if (url.searchParams.has('thumbnail')) {

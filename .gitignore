@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+.legacy/
+/config.ini
+output_images/
+.env*
+*.log

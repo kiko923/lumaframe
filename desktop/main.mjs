@@ -4,7 +4,7 @@ import { mkdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaults, readDraft, validateJob } from '../shared/settings.mjs';
-import { createBatch, readReference } from './images.mjs';
+import { createBatch, listImageModels, readReference } from './images.mjs';
 import { createSettings, parseLegacy } from './settings.mjs';
 
 const page = new URL('../dist/index.html', import.meta.url);
@@ -60,6 +60,17 @@ function installHandlers(initial) {
 
   handle('settings:get', () => settings.get());
   handle('settings:reveal-key', () => settings.key());
+  handle('models:list', async () => {
+    const key = settings.key();
+    if (!key) throw new Error('请先在连接设置中保存 API Key');
+    try {
+      return await listImageModels(key);
+    } catch (error) {
+      if (error.name === 'TimeoutError') throw new Error('获取模型超时，请重试');
+      if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查网络后重试');
+      throw error;
+    }
+  });
   handle('settings:save', (draft, key) => settings.save(draft, typeof key === 'string' ? key : undefined));
   handle('settings:import', async () => {
     const { filePaths } = await dialog.showOpenDialog(window, {

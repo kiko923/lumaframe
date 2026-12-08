@@ -2,11 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowDownRight, ArrowUpRight, Aperture, ChevronDown, ChevronLeft, ChevronRight, CircleAlert,
-  Eye, EyeOff, FolderOpen, Image, Images, LoaderCircle, Scan, Settings2, Sparkles,
+  Eye, EyeOff, FolderOpen, Image, Images, LoaderCircle, RefreshCw, Scan, Settings2, Sparkles,
   Square, Terminal, X,
 } from 'lucide-react';
 import '@fontsource-variable/inter';
-import { defaults, formats, qualities, sizes } from '../shared/settings.mjs';
+import { builtInModels, defaults, formats, qualities, sizes } from '../shared/settings.mjs';
 import './studio.css';
 
 const api = window.studio;
@@ -21,8 +21,8 @@ function Field({ label, children }) {
   return <label className="field">{label}{children}</label>;
 }
 
-function Select({ value, onChange, children }) {
-  return <span className="select"><select value={value} onChange={onChange}>{children}</select><ChevronDown size={14} /></span>;
+function Select({ children, ...props }) {
+  return <span className="select"><select {...props}>{children}</select><ChevronDown size={14} /></span>;
 }
 
 function IconButton({ icon: Icon, label, ...props }) {
@@ -183,6 +183,10 @@ function App() {
   const [loaded, setLoaded] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
+  const [customModel, setCustomModel] = useState(false);
+  const [remoteModels, setRemoteModels] = useState([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [modelFeedback, setModelFeedback] = useState(null);
   const [reference, setReference] = useState(null);
   const [notice, setNotice] = useState('');
   const [phase, setPhase] = useState('idle');
@@ -196,6 +200,8 @@ function App() {
   const busy = ['starting', 'running', 'stopping'].includes(phase);
   const done = stats.success + stats.failed;
   const selected = results.find(item => item.id === selectedId) ?? results.at(-1);
+  const modelOptions = [...new Set([...builtInModels, ...remoteModels])];
+  const editingModel = customModel || !modelOptions.includes(draft.model);
   const update = name => event => setDraft(value => ({ ...value, [name]: event.target.value }));
   const toggleLog = () => setLogOpen(value => !value);
 
@@ -273,12 +279,38 @@ function App() {
     setNotice(value.warning);
   }
 
+  async function fetchModels() {
+    if (!hasKey) {
+      setModelFeedback({ text: '请先在连接设置中保存 API Key。' });
+      setConnectionOpen(true);
+      return;
+    }
+    setModelFeedback(null);
+    setFetchingModels(true);
+    try {
+      const ids = await api.listModels();
+      setRemoteModels(ids);
+      setModelFeedback({ text: ids.length
+        ? `已获取 ${ids.length} 个生图模型。`
+        : '服务未返回可用的 GPT Image 模型。你仍可选择内置模型或手动输入。' });
+    } catch (error) {
+      setModelFeedback({ text: error.message, error: true });
+    } finally {
+      setFetchingModels(false);
+    }
+  }
+
+  function resetModelList() {
+    setRemoteModels([]);
+    setModelFeedback(null);
+  }
+
   return <div className="app">
     <header className="titlebar">
       <span className="brand"><Aperture size={21} strokeWidth={2.25} />LumaFrame</span>
       <span className="titlebar-divider" />
       <span className="workspace-title">图像工作台</span>
-      <button type="button" className="connection-button" onClick={() => setConnectionOpen(true)} disabled={!loaded || busy}>
+      <button type="button" className="connection-button" onClick={() => setConnectionOpen(true)} disabled={!loaded || busy || fetchingModels}>
         <span className={`connection-dot ${hasKey ? 'configured' : ''}`} />
         {hasKey ? '已配置 API Key' : '连接设置'}<Settings2 size={15} />
       </button>
@@ -312,7 +344,28 @@ function App() {
               placeholder="描述你想要的画面…" rows={4} /></Field>
             <section className="form-section" aria-labelledby="image-fields">
               <h2 id="image-fields"><Settings2 size={16} /> 图像参数</h2>
-              <Field label="模型"><input value={draft.model} onChange={update('model')} spellCheck="false" /></Field>
+              <div className="model-field">
+                <div className="model-label">
+                  <label htmlFor="model-choice">模型</label>
+                  <button type="button" className="quiet-button" disabled={fetchingModels} onClick={fetchModels}>
+                    <RefreshCw size={13} className={fetchingModels ? 'spin' : undefined} />
+                    {fetchingModels ? '正在获取' : '获取模型'}
+                  </button>
+                </div>
+                <Select id="model-choice" value={editingModel ? '' : draft.model} onChange={event => {
+                  const model = event.target.value;
+                  setCustomModel(!model);
+                  setDraft(value => ({ ...value, model }));
+                }}>
+                  {modelOptions.map(model => <option key={model} value={model}>{model}</option>)}
+                  <option value="">自定义</option>
+                </Select>
+                {editingModel && <Field label="自定义模型 ID">
+                  <input value={draft.model} onChange={update('model')} placeholder="输入模型 ID" spellCheck="false" />
+                </Field>}
+                {modelFeedback && <p className={`model-feedback${modelFeedback.error ? ' model-error' : ''}`}
+                  role={modelFeedback.error ? 'alert' : 'status'}>{modelFeedback.text}</p>}
+              </div>
               <Field label="尺寸预设"><Select value={draft.size} onChange={update('size')}>
                 {sizes.map(([value, name]) => <option key={value} value={value}>
                   {name}{value !== 'auto' ? ` · ${uppercaseDimensions(value)}` : ''}
@@ -382,11 +435,17 @@ function App() {
       </div>
     </footer>
     {connectionOpen && <ConnectionDialog hasKey={hasKey} onClose={() => setConnectionOpen(false)}
-      onSave={async key => { applySettings(await api.save(draft, key)); return true; }}
+      onSave={async key => {
+        applySettings(await api.save(draft, key));
+        if (key !== undefined) resetModelList();
+        return true;
+      }}
       onImport={async () => {
         const value = await api.importLegacy();
         if (!value) return false;
         applySettings(value);
+        setCustomModel(false);
+        resetModelList();
         setNotice('旧版配置已导入');
         return true;
       }} />}

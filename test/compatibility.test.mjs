@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createBatch, requestImage } from '../desktop/images.mjs';
+import { createBatch, listImageModels, requestImage } from '../desktop/images.mjs';
 import { createSettings, parseLegacy } from '../desktop/settings.mjs';
 import { defaults, validateJob } from '../shared/settings.mjs';
 
@@ -120,4 +120,44 @@ test('停止队列保留在途结果与失败信息，跳过未派发请求', as
   assert.match(emitted.find(event => event.log.level === 'error').log.message, /503 · provider busy · \[已隐藏\]/);
   const [file] = await readdir(directory);
   assert.deepEqual(await readFile(path.join(directory, file)), image);
+});
+
+test('模型发现使用 Bearer 认证并按 ID 筛选和去重', async context => {
+  const requests = [];
+  const url = await listen(context, (request, response) => {
+    requests.push([request.method, request.url, request.headers.authorization]);
+    response.end(JSON.stringify({
+      object: 'list',
+      data: [
+        { id: 'gpt-image-2.6-sunburst', display_name: 'GPT Image 2.6 Sunburst' },
+        { id: 'gpt-5', display_name: 'Image Model' },
+        { id: 'text-embedding-3-small' },
+        { id: 'gpt-image-2.6-sunburst' },
+        { id: 'gpt-image-1-mini' },
+        { id: 'gpt-image-unrelated' },
+        { id: { trim: true } },
+        null,
+      ],
+    }));
+  });
+  assert.deepEqual(await listImageModels('test-key', url), ['gpt-image-2.6-sunburst', 'gpt-image-1-mini']);
+  assert.deepEqual(requests, [['GET', '/v1/models', 'Bearer test-key']]);
+});
+
+test('模型发现区分空结果、无效响应和 HTTP 错误', async context => {
+  const payloads = [
+    [200, { data: [] }],
+    [200, { data: [{ id: 'gpt-5' }] }],
+    [200, { models: [] }],
+    [401, { error: { message: 'Invalid test-key' } }],
+  ];
+  const url = await listen(context, (_request, response) => {
+    const [status, payload] = payloads.shift();
+    response.statusCode = status;
+    response.end(JSON.stringify(payload));
+  });
+  assert.deepEqual(await listImageModels('test-key', url), []);
+  assert.deepEqual(await listImageModels('test-key', url), []);
+  await assert.rejects(listImageModels('test-key', url), /模型列表格式无效/);
+  await assert.rejects(listImageModels('test-key', url), /401 · Invalid \[已隐藏\]/);
 });

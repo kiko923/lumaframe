@@ -9,6 +9,7 @@ async function invoke(channel, ...args) {
 contextBridge.exposeInMainWorld('studio', {
   load: () => invoke('settings:get'),
   revealKey: () => invoke('settings:reveal-key'),
+  listModels: () => invoke('models:list'),
   save: (draft, key) => invoke('settings:save', draft, key),
   importLegacy: () => invoke('settings:import'),
   chooseFolder: () => invoke('dialog:folder'),

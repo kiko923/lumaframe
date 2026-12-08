@@ -54,6 +54,25 @@ async function responseError(response, operation, apiKey) {
   return new Error(`${operation} HTTP ${response.status}${detail ? ` · ${detail}` : ''}`);
 }
 
+export async function listImageModels(apiKey, baseUrl = service) {
+  const response = await fetch(new URL('/v1/models', baseUrl), {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw await responseError(response, '获取模型失败', apiKey);
+
+  const payload = await response.json().catch(() => null);
+  if (!Array.isArray(payload?.data)) throw new Error('服务返回的模型列表格式无效');
+  const imageIds = new Set();
+  for (const model of payload.data) {
+    if (typeof model?.id !== 'string') continue;
+    const id = model.id.trim();
+    if (/^gpt-image-\d+(?:\.\d+)*(?:-[a-z\d]+)*$/.test(id)) imageIds.add(id);
+  }
+  return [...imageIds];
+}
+
 async function extractImage(payload, apiKey, baseUrl, signal) {
   const items = Array.isArray(payload?.data) ? payload.data : [];
   for (const item of items) {

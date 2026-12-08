@@ -1,3 +1,10 @@
+export const builtInModels = [
+  'gpt-image-2.6-sunburst',
+  'gpt-image-2.6-flare',
+  'gpt-image-2.5-sunburst',
+  'gpt-image-2.5-flare',
+];
+
 export const sizes = [
   ['1024x1024', '1K 方图 · 1:1'],
   ['2048x2048', '2K 方图 · 1:1'],
@@ -19,7 +26,7 @@ export const formats = ['png', 'jpeg', 'webp'];
 
 export function defaults(outputDir) {
   return {
-    model: 'gpt-image-2.6-sunburst',
+    model: builtInModels[0],
     mode: 'generate',
     prompt: '一只西瓜在跳舞',
     size: '3840x2160',

@@ -4,5 +4,6 @@ release/
 .legacy/
 /config.ini
 output_images/
+/output/
 .env*
 *.log

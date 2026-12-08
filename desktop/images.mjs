@@ -2,8 +2,23 @@ import { randomUUID } from 'node:crypto';
 import { open, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
 
-export const service = 'https://moonup.dev';
+export const defaultApiEndpoint = 'https://moonup.dev/v1';
+
+export function normalizeApiEndpoint(input) {
+  const url = typeof input === 'string' && URL.parse(input.trim());
+  if (!url || !['https:', 'http:'].includes(url.protocol)) {
+    throw new Error('请输入以 https:// 或 http:// 开头的 API 地址');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('API 地址只能包含域名、端口和路径');
+  }
+  const basePath = url.pathname.replace(/\/+$/, '');
+  return `${url.origin}${basePath.endsWith('/v1') ? basePath : `${basePath}/v1`}`;
+}
+
 const maxReferenceSize = 4 * 1024 * 1024;
 const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
 const jpegHeader = Buffer.from('ffd8ff', 'hex');
@@ -54,15 +69,28 @@ async function responseError(response, operation, apiKey) {
   return new Error(`${operation} HTTP ${response.status}${detail ? ` · ${detail}` : ''}`);
 }
 
-export async function listImageModels(apiKey, baseUrl = service) {
-  const response = await fetch(new URL('/v1/models', baseUrl), {
+async function fetchModelList(apiKey, baseUrl) {
+  const response = await fetch(`${normalizeApiEndpoint(baseUrl)}/models`, {
     headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw await responseError(response, '获取模型失败', apiKey);
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error('API 地址发生重定向，请填写最终地址');
+  }
+  if (!response.ok) throw await responseError(response, '访问模型列表失败', apiKey);
+  return response.json();
+}
 
-  const payload = await response.json().catch(() => null);
+export async function listImageModels(apiKey, baseUrl = defaultApiEndpoint) {
+  let payload;
+  try {
+    payload = await fetchModelList(apiKey, baseUrl);
+  } catch (error) {
+    if (['TimeoutError', 'AbortError'].includes(error.name)) throw new Error('连接测试超时，请重试');
+    if (error instanceof TypeError) throw new Error('无法连接 API，请检查地址和网络');
+    if (!(error instanceof SyntaxError)) throw error;
+  }
   if (!Array.isArray(payload?.data)) throw new Error('服务返回的模型列表格式无效');
   const imageIds = new Set();
   for (const model of payload.data) {
@@ -92,14 +120,71 @@ async function extractImage(payload, apiKey, baseUrl, signal) {
   throw new Error('服务未返回图片');
 }
 
-export async function requestImage(job, apiKey, image, baseUrl = service, signal = AbortSignal.timeout(600_000)) {
+function decodeImage(bytes) {
+  const format = imageFormat(bytes);
+  if (!format) throw new Error('图片服务返回了无法识别的图片');
+  return { bytes, format };
+}
+
+async function readImageStream(body, type, onPreview) {
+  const input = Readable.fromWeb(body);
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  input.on('error', () => lines.close());
+  let event = '';
+  let data = [];
+  try {
+    for await (const line of lines) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+      if (line !== '') continue;
+      const message = data.join('\n');
+      const eventName = event;
+      event = '';
+      data = [];
+      if (!message) continue;
+      if (message === '[DONE]') break;
+      let payload;
+      try {
+        payload = JSON.parse(message);
+      } catch {
+        throw new Error('服务返回了格式无效的流式事件');
+      }
+      const name = payload?.type || eventName;
+      if (name === 'error' || eventName === 'error' || payload?.error) {
+        const detail = payload?.error?.message ?? payload?.message ?? '服务终止了流式生成';
+        throw new Error(String(detail).slice(0, 1000));
+      }
+      if (name === `${type}.completed`) {
+        if (typeof payload.b64_json !== 'string') throw new Error('最终事件缺少图片数据');
+        return decodeImage(Buffer.from(payload.b64_json, 'base64'));
+      }
+      if (name === `${type}.partial_image` && typeof payload.b64_json === 'string') {
+        const bytes = Buffer.from(payload.b64_json, 'base64');
+        const format = imageFormat(bytes);
+        if (format) onPreview?.({ bytes, format });
+      }
+    }
+    if (input.errored) throw input.errored;
+    throw new Error('流式连接已结束，未收到最终图片');
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
+export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000), onPreview) {
   const fields = {
     model: job.model, prompt: job.prompt, n: 1, quality: job.quality, output_format: job.format,
   };
   if (job.size !== 'auto') fields.size = job.size;
   if (job.format !== 'png') fields.output_compression = job.compression;
+  if (job.partialImages) {
+    fields.stream = true;
+    fields.partial_images = job.partialImages;
+  }
 
   const headers = { Authorization: `Bearer ${apiKey}` };
+  if (job.partialImages) headers.Accept = 'text/event-stream, application/json';
   let body;
   if (image) {
     body = new FormData();
@@ -110,10 +195,13 @@ export async function requestImage(job, apiKey, image, baseUrl = service, signal
     body = JSON.stringify(fields);
   }
   const endpoint = image ? 'edits' : 'generations';
-  const response = await fetch(new URL(`/v1/images/${endpoint}`, baseUrl), {
+  const response = await fetch(`${normalizeApiEndpoint(baseUrl)}/images/${endpoint}`, {
     method: 'POST', headers, body, signal,
   });
   if (!response.ok) throw await responseError(response, '生成失败', apiKey);
+  if (response.body && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) {
+    return readImageStream(response.body, image ? 'image_edit' : 'image_generation', onPreview);
+  }
 
   let payload;
   try {
@@ -121,13 +209,10 @@ export async function requestImage(job, apiKey, image, baseUrl = service, signal
   } catch {
     throw new Error('图片服务返回了无效的 JSON 响应');
   }
-  const bytes = await extractImage(payload, apiKey, baseUrl, signal);
-  const format = imageFormat(bytes);
-  if (!format) throw new Error('图片服务返回了无法识别的图片');
-  return { bytes, format };
+  return decodeImage(await extractImage(payload, apiKey, baseUrl, signal));
 }
 
-export function createBatch({ job, apiKey, reference, emit, registerImage, baseUrl = service }) {
+export function createBatch({ job, apiKey, reference, emit, registerImage, baseUrl = defaultApiEndpoint }) {
   let next = 1;
   let stopRequested = false;
   let successTime = 0;
@@ -146,7 +231,9 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
       let result;
       let errorMessage;
       try {
-        const { bytes, format } = await requestImage(job, apiKey, reference, baseUrl);
+        const { bytes, format } = await requestImage(job, apiKey, reference, baseUrl, undefined, preview => {
+          emit({ preview: { ...preview, task } });
+        });
         const stamp = new Date().toISOString().replace('T', '_').replace(/[:.]/g, '').replace('Z', '');
         const name = `img_${stamp}_${task}_${randomUUID().slice(0, 8)}.${format}`;
         const file = path.join(job.outputDir, name);
@@ -157,7 +244,8 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
           throw error;
         }
         const elapsed = (performance.now() - started) / 1000;
-        result = { ...registerImage(file, format), name, bytes: bytes.length, format, elapsed, task };
+        const details = { name, bytes: bytes.length, format, elapsed, task, model: job.model, prompt: job.prompt, mode: job.mode };
+        result = { ...details, ...registerImage(file, details) };
         stats.success++;
         successTime += elapsed;
         stats.average = successTime / stats.success;
@@ -168,6 +256,7 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
           : String(error.message).replaceAll(apiKey, '[已隐藏]');
       }
       stats.running--;
+      if (job.partialImages) emit({ completedPreviewTask: task });
       const phase = stopRequested ? 'stopping' : 'running';
       if (result) {
         update(phase, `#${task} 已保存 · ${result.elapsed.toFixed(1)} 秒 · ${result.name}`, { level: 'success', result });

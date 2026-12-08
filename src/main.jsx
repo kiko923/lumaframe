@@ -2,11 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowDownRight, ArrowUpRight, Aperture, ChevronDown, ChevronLeft, ChevronRight, CircleAlert,
-  Eye, EyeOff, FolderOpen, Image, Images, LoaderCircle, RefreshCw, Scan, Settings2, Sparkles,
+  Copy, Eye, EyeOff, FolderOpen, History, Image, Images, LoaderCircle, RefreshCw, Scan, Settings2, Sparkles,
   Square, Terminal, X,
 } from 'lucide-react';
 import '@fontsource-variable/inter';
 import { builtInModels, defaults, formats, qualities, sizes } from '../shared/settings.mjs';
+import { HistoryDialog } from './HistoryDialog.jsx';
 import './studio.css';
 
 const api = window.studio;
@@ -16,6 +17,28 @@ const emptyStats = { total: 0, success: 0, failed: 0, running: 0, skipped: 0, av
 const phaseLabels = {
   idle: '就绪', starting: '正在准备', running: '生成中', stopping: '正在停止', stopped: '已停止', finished: '已完成',
 };
+
+async function copyImage(entry) {
+  if (entry.format !== 'webp' && entry.format !== 'gif') {
+    await api.copyImage(entry.id);
+    return;
+  }
+  const bitmap = new window.Image();
+  bitmap.crossOrigin = 'anonymous';
+  bitmap.src = entry.url;
+  try {
+    await bitmap.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.naturalWidth;
+    canvas.height = bitmap.naturalHeight;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!png) throw new Error();
+    await api.copyImage(entry.id, new Uint8Array(await png.arrayBuffer()));
+  } catch {
+    throw new Error('无法复制图片，请确认文件仍可读取');
+  }
+}
 
 function Field({ label, children }) {
   return <label className="field">{label}{children}</label>;
@@ -29,9 +52,10 @@ function IconButton({ icon: Icon, label, ...props }) {
   return <button type="button" className="icon-button" title={label} aria-label={label} {...props}><Icon size={16} /></button>;
 }
 
-function ConnectionDialog({ hasKey, onClose, onSave, onImport }) {
+function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
   const dialog = useRef(null);
   const input = useRef(null);
+  const [endpoint, setEndpoint] = useState(apiEndpoint);
   const [key, setKey] = useState('');
   const [edited, setEdited] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -42,14 +66,17 @@ function ConnectionDialog({ hasKey, onClose, onSave, onImport }) {
     const previous = document.activeElement;
     dialog.current.showModal();
     input.current.focus();
-    return () => previous?.focus();
+    const element = dialog.current;
+    return () => { element.close(); previous?.focus(); };
   }, []);
 
-  async function submit(action) {
+  async function submit(event) {
+    event.preventDefault();
     setWorking(true);
     setError('');
     try {
-      if (await action()) onClose();
+      await onSave(endpoint, edited ? key : undefined);
+      onClose();
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -83,37 +110,36 @@ function ConnectionDialog({ hasKey, onClose, onSave, onImport }) {
     if (!working) onClose();
   }} aria-labelledby="connection-title">
     <header className="dialog-heading">
-      <div><h2 id="connection-title">连接设置</h2><p>图片服务 · moonup.dev</p></div>
+      <h2 id="connection-title">连接设置</h2>
       <IconButton icon={X} label="关闭设置" onClick={onClose} disabled={working} />
     </header>
-    <form onSubmit={event => {
-      event.preventDefault();
-      void submit(() => onSave(edited ? key : undefined));
-    }}>
+    <form onSubmit={submit} aria-busy={working} className="connection-form">
+      <Field label="API 端点">
+        <input ref={input} value={endpoint} required spellCheck="false" autoComplete="url"
+          placeholder="https://moonup.dev/v1" readOnly={working} onChange={event => setEndpoint(event.target.value)} />
+      </Field>
       <Field label="API Key">
         <span className="password-field">
-          <input ref={input} type={visible ? 'text' : 'password'} spellCheck="false" autoComplete="off"
+          <input type={visible ? 'text' : 'password'} spellCheck="false" autoComplete="off" readOnly={working}
             value={key} placeholder={hasKey ? '已保存 · 输入以替换' : '输入服务提供的 API Key'}
             onChange={event => { setEdited(true); setKey(event.target.value); }} />
           <IconButton icon={visible ? EyeOff : Eye} label={visible ? '隐藏 API Key' : '显示 API Key'}
             onClick={toggleVisibility} disabled={working} />
         </span>
       </Field>
-      <p className="field-note">密钥会由 Windows 加密并存储在当前用户的本地配置中。</p>
+      <p className="field-note">保存前会请求模型列表验证连接。通过后由 Windows 加密保存密钥。</p>
       {error && <p className="notice" role="alert">{error}</p>}
       <div className="dialog-actions">
-        <button type="button" className="quiet-button" onClick={() => submit(onImport)} disabled={working}>
-          <FolderOpen size={16} /> 导入旧版 INI
+        <button type="button" className="quiet-button" onClick={onClose} disabled={working}>取消</button>
+        <button type="submit" className="primary-button" disabled={working}>
+          {working && <LoaderCircle size={15} className="spin" />}{working ? '正在测试连接' : '测试并保存'}
         </button>
-        {hasKey && <button type="button" className="quiet-button" onClick={() => submit(() => onSave(''))}
-          disabled={working}>移除密钥</button>}
-        <button type="submit" className="primary-button" disabled={working}>保存设置</button>
       </div>
     </form>
   </dialog>;
 }
 
-function Canvas({ selected, results, busy, onSelect, onOpenFolder, onReveal, onLog, logOpen, logs }) {
+function Canvas({ selected, preview, results, busy, onSelect, onCopy, onOpenFolder, onReveal, onLog, logOpen, logs }) {
   const [fit, setFit] = useState(true);
   const [dimensions, setDimensions] = useState(null);
   const thumbnails = useRef(null);
@@ -132,8 +158,18 @@ function Canvas({ selected, results, busy, onSelect, onOpenFolder, onReveal, onL
       </div>
     </header>
     <div className="canvas-body">
-      <div className={`viewport ${selected && !fit ? 'actual-size' : ''}`}>
-        {selected ? <img key={selected.id} className="output-image" src={selected.url} alt={selected.name}
+      <div className={`viewport ${!preview && selected && !fit ? 'actual-size' : ''}`} tabIndex={selected && !preview ? 0 : undefined}
+        aria-label={selected && !preview ? '图片预览，可按 Ctrl+C 复制' : undefined}
+        onKeyDown={event => {
+          if (selected && !preview && event.ctrlKey && event.key.toLowerCase() === 'c') {
+            event.preventDefault();
+            onCopy(selected);
+          }
+        }}>
+        {preview ? <>
+          <img className="output-image" src={preview.url} alt={`第 ${preview.task} 张图像的生成预览`} />
+          <div className="preview-status"><LoaderCircle size={14} className="spin" />第 {preview.task} 张 · 流式预览</div>
+        </> : selected ? <img key={selected.id} className="output-image" src={selected.url} alt={selected.name}
           onLoad={event => setDimensions({
             id: selected.id, label: `${event.currentTarget.naturalWidth} × ${event.currentTarget.naturalHeight}`,
           })} /> :
@@ -146,8 +182,9 @@ function Canvas({ selected, results, busy, onSelect, onOpenFolder, onReveal, onL
             <p>{busy ? '生成完成后，图片会出现在这里。' : '填写提示词并开始生成，结果会显示在这里。'}</p>
           </div>}
       </div>
-      {selected && <div className="preview-tools">
+      {selected && !preview && <div className="preview-tools">
         <span title={selected.name}>{imageDimensions} · {selected.format.toUpperCase()} · {Math.round(selected.bytes / 1024)} KB</span>
+        <button type="button" className="quiet-button" onClick={() => onCopy(selected)}><Copy size={15} /> 复制图片</button>
         <button type="button" className="quiet-button" onClick={() => setFit(!fit)}>{fit ? '实际尺寸' : '适应画布'}</button>
         <IconButton icon={ArrowUpRight} label="在资源管理器中显示" onClick={() => onReveal(selected.id)} />
       </div>}
@@ -183,7 +220,9 @@ function App() {
   const [defaultOutputDir, setDefaultOutputDir] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [hasKey, setHasKey] = useState(false);
+  const [apiEndpoint, setApiEndpoint] = useState('');
   const [connectionOpen, setConnectionOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [customModel, setCustomModel] = useState(false);
   const [remoteModels, setRemoteModels] = useState([]);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -195,6 +234,7 @@ function App() {
   const [logs, setLogs] = useState([]);
   const [logOpen, setLogOpen] = useState(false);
   const [results, setResults] = useState([]);
+  const [preview, setPreview] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
   const form = useRef(null);
   const prompt = useRef(null);
@@ -212,8 +252,10 @@ function App() {
       return;
     }
     const unsubscribe = api.onBatch(event => {
+      if (event.preview) setPreview(event.preview);
+      if (event.clearPreview || event.reset || event.phase === 'finished' || event.phase === 'stopped') setPreview(null);
       if (event.stats) setStats(event.stats);
-      setPhase(event.phase);
+      if (event.phase) setPhase(event.phase);
       if (event.reset) {
         setResults([]);
         setSelectedId(null);
@@ -226,6 +268,7 @@ function App() {
       setDraft(value.draft);
       setDefaultOutputDir(value.defaultOutputDir);
       setHasKey(value.hasKey);
+      setApiEndpoint(value.apiEndpoint);
       setNotice(value.warning);
       setLoaded(true);
     }).catch(error => setNotice(error.message));
@@ -234,14 +277,14 @@ function App() {
 
   useEffect(() => {
     function shortcut(event) {
-      if (event.ctrlKey && event.key === 'Enter' && !busy && loaded && !connectionOpen) {
+      if (event.ctrlKey && event.key === 'Enter' && !busy && loaded && !connectionOpen && !historyOpen) {
         event.preventDefault();
         form.current?.requestSubmit();
       }
     }
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
-  }, [busy, loaded, connectionOpen]);
+  }, [busy, loaded, connectionOpen, historyOpen]);
 
   async function action(run) {
     try {
@@ -275,12 +318,6 @@ function App() {
     }
   }
 
-  function applySettings(value) {
-    setDraft(value.draft);
-    setHasKey(value.hasKey);
-    setNotice(value.warning);
-  }
-
   async function fetchModels() {
     if (!hasKey) {
       setModelFeedback({ text: '请先在连接设置中保存 API Key。' });
@@ -302,16 +339,14 @@ function App() {
     }
   }
 
-  function resetModelList() {
-    setRemoteModels([]);
-    setModelFeedback(null);
-  }
-
   return <div className="app">
     <header className="titlebar">
       <span className="brand"><Aperture size={21} strokeWidth={2.25} />LumaFrame</span>
       <span className="titlebar-divider" />
       <span className="workspace-title">图像工作台</span>
+      <button type="button" className="history-button" onClick={() => setHistoryOpen(true)} disabled={!loaded || busy}>
+        <History size={15} /> 生成历史
+      </button>
       <button type="button" className="connection-button" onClick={() => setConnectionOpen(true)} disabled={!loaded || busy || fetchingModels}>
         <span className={`connection-dot ${hasKey ? 'configured' : ''}`} />
         {hasKey ? '已配置 API Key' : '连接设置'}<Settings2 size={15} />
@@ -383,6 +418,12 @@ function App() {
               </div>
               {draft.format !== 'png' && <Field label="压缩质量"><input type="number" min="0" max="100"
                 value={draft.compression} onChange={update('compression')} /></Field>}
+              <Field label="流式预览"><Select value={draft.partialImages} onChange={update('partialImages')}>
+                <option value="0">关闭</option>
+                <option value="1">最多 1 张预览</option>
+                <option value="2">最多 2 张预览</option>
+                <option value="3">最多 3 张预览</option>
+              </Select></Field>
               <details className="custom-size" open={draft.customSize ? true : undefined}>
                 <summary>自定义尺寸 <ChevronDown size={14} /></summary>
                 <Field label="宽 × 高"><input placeholder="例如 1536x1024" value={draft.customSize} onChange={update('customSize')} /></Field>
@@ -409,8 +450,8 @@ function App() {
                   setNotice('参数已保存');
                 })}><ArrowDownRight size={15} /> 保存参数</button>
                 {draft.outputDir.trim() ? <button type="button" className="quiet-button"
-                  onClick={() => setDraft(value => ({ ...value, outputDir: '' }))}>使用安装目录</button>
-                  : <p className="field-note">默认使用安装目录</p>}
+                  onClick={() => setDraft(value => ({ ...value, outputDir: '' }))}>恢复默认</button>
+                  : <p className="field-note">默认保存在 output 文件夹</p>}
               </div>
             </section>
           </fieldset>
@@ -427,7 +468,8 @@ function App() {
           </div>
         </form>
       </aside>
-      <Canvas selected={selected} results={results} busy={busy} onSelect={setSelectedId}
+      <Canvas selected={selected} preview={selectedId ? null : preview} results={results} busy={busy} onSelect={setSelectedId}
+        onCopy={entry => action(async () => { await copyImage(entry); setNotice('图片已复制，可以粘贴到微信'); })}
         onOpenFolder={() => action(() => api.openFolder(draft.outputDir))}
         onReveal={id => action(() => api.revealImage(id))} onLog={toggleLog} logOpen={logOpen} logs={logs} />
     </main>
@@ -442,20 +484,19 @@ function App() {
         <span>平均 <b>{stats.success ? `${stats.average.toFixed(1)} 秒` : '—'}</b></span>
       </div>
     </footer>
-    {connectionOpen && <ConnectionDialog hasKey={hasKey} onClose={() => setConnectionOpen(false)}
-      onSave={async key => {
-        applySettings(await api.save(draft, key));
-        if (key !== undefined) resetModelList();
-        return true;
-      }}
-      onImport={async () => {
-        const value = await api.importLegacy();
-        if (!value) return false;
-        applySettings(value);
-        setCustomModel(false);
-        resetModelList();
-        setNotice('旧版配置已导入');
-        return true;
+    {connectionOpen && <ConnectionDialog apiEndpoint={apiEndpoint} hasKey={hasKey} onClose={() => setConnectionOpen(false)}
+      onSave={async (endpoint, key) => {
+        const value = await api.connect(endpoint, key);
+        setHasKey(value.hasKey);
+        setApiEndpoint(value.apiEndpoint);
+        setRemoteModels(value.models);
+        setModelFeedback(null);
+        setNotice('连接验证通过，设置已保存');
+      }} />}
+    {historyOpen && <HistoryDialog onClose={() => setHistoryOpen(false)} copyImage={copyImage}
+      onRemoved={ids => {
+        setResults(items => items.filter(item => !ids.has(item.id)));
+        setSelectedId(id => ids.has(id) ? null : id);
       }} />}
   </div>;
 }

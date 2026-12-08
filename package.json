@@ -1,7 +1,7 @@
 {
   "name": "lumaframe",
   "productName": "LumaFrame",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Image generation and editing workspace for Windows",
   "author": "kiko923",
   "repository": { "type": "git", "url": "https://github.com/kiko923/lumaframe.git" },
@@ -36,6 +36,7 @@
       "signAndEditExecutable": true
     },
     "nsis": {
+      "include": "build/installer.nsh",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,

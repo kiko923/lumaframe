@@ -1,63 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { readDraft, sizes } from '../shared/settings.mjs';
-
-export function parseLegacy(source, baseDir, initial) {
-  const fields = new Map();
-  let section = '';
-  let key;
-  for (const line of source.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const text = line.trim();
-    if (!text || /^[#;]/.test(text)) continue;
-    const heading = /^\[([^\]]+)\]$/.exec(text);
-    if (heading) {
-      section = heading[1];
-      key = undefined;
-      continue;
-    }
-    if (section !== 'settings') continue;
-    if (/^\s/.test(line) && key) {
-      fields.set(key, `${fields.get(key)}\n${text}`);
-      continue;
-    }
-    const field = /^([\w]+)\s*[=:]\s*(.*)$/.exec(text);
-    if (field) {
-      key = field[1].toLowerCase();
-      fields.set(key, field[2]);
-    }
-  }
-  if (fields.size === 0) throw new Error('所选文件缺少旧版 [settings] 配置');
-
-  const legacySize = fields.get('size');
-  const dimensions = legacySize?.match(/\b\d+\s*[×x]\s*\d+\b/i)?.[0].replace(/\s/g, '').replace('×', 'x').toLowerCase();
-  const size = legacySize?.startsWith('auto') ? 'auto' : dimensions;
-  const recognizedSize = sizes.some(([value]) => value === size);
-  const outputDir = fields.get('output_dir');
-  return {
-    apiKey: fields.get('api_key')?.trim(),
-    draft: readDraft({
-      model: fields.get('model'),
-      prompt: fields.get('prompt'),
-      size: recognizedSize ? size : undefined,
-      customSize: fields.get('custom_size') || (recognizedSize ? '' : dimensions),
-      quality: fields.get('quality'),
-      format: fields.get('output_format'),
-      compression: fields.get('compression'),
-      count: fields.get('total_requests'),
-      concurrency: fields.get('concurrency'),
-      outputDir: outputDir ? path.resolve(baseDir, outputDir) : undefined,
-    }, initial),
-  };
-}
+import { readDraft } from '../shared/settings.mjs';
+import { defaultApiEndpoint, listImageModels, normalizeApiEndpoint } from './images.mjs';
 
 export function createSettings(file, initial, encryption) {
-  let state = { draft: initial };
+  let state = { draft: initial, apiEndpoint: defaultApiEndpoint };
   let warning = '';
+  let testing = false;
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     state = {
       draft: readDraft(saved.draft, initial),
+      apiEndpoint: normalizeApiEndpoint(saved.apiEndpoint ?? defaultApiEndpoint),
       encryptedKey: typeof saved.encryptedKey === 'string' ? saved.encryptedKey : undefined,
     };
   } catch (error) {
@@ -65,7 +20,7 @@ export function createSettings(file, initial, encryption) {
   }
 
   function get() {
-    return { draft: state.draft, hasKey: Boolean(state.encryptedKey), warning };
+    return { draft: state.draft, apiEndpoint: state.apiEndpoint, hasKey: Boolean(state.encryptedKey), warning };
   }
 
   function key() {
@@ -77,17 +32,7 @@ export function createSettings(file, initial, encryption) {
     }
   }
 
-  function save(draft, newKey) {
-    let encryptedKey = state.encryptedKey;
-    if (typeof newKey === 'string') {
-      const cleaned = newKey.trim();
-      if (cleaned && !encryption.isEncryptionAvailable()) {
-        throw new Error('系统密钥加密暂不可用，配置未保存');
-      }
-      encryptedKey = cleaned ? encryption.encryptString(cleaned).toString('base64') : undefined;
-    }
-
-    const next = { draft: readDraft(draft, initial), encryptedKey };
+  function persist(next) {
     const temporary = `${file}.${randomUUID()}.tmp`;
     mkdirSync(path.dirname(file), { recursive: true });
     try {
@@ -101,5 +46,29 @@ export function createSettings(file, initial, encryption) {
     return get();
   }
 
-  return { get, key, save };
+  function save(draft) {
+    return persist({ ...state, draft: readDraft(draft, initial) });
+  }
+
+  async function saveConnection(endpoint, submittedKey) {
+    if (testing) throw new Error('正在测试连接');
+    const apiEndpoint = normalizeApiEndpoint(endpoint);
+    const suppliedKey = typeof submittedKey === 'string' ? submittedKey.trim() : '';
+    const apiKey = suppliedKey || (apiEndpoint === state.apiEndpoint ? key() : '');
+    if (!apiKey) throw new Error('请输入此 API 地址的密钥');
+    if (!/^[\x21-\x7e]+$/.test(apiKey)) throw new Error('API Key 格式无效，请检查空格和换行');
+    testing = true;
+    try {
+      const models = await listImageModels(apiKey, apiEndpoint);
+      if (suppliedKey && !encryption.isEncryptionAvailable()) {
+        throw new Error('系统密钥加密暂不可用，配置未保存');
+      }
+      const encryptedKey = suppliedKey ? encryption.encryptString(apiKey).toString('base64') : state.encryptedKey;
+      return { ...persist({ ...state, apiEndpoint, encryptedKey }), models };
+    } finally {
+      testing = false;
+    }
+  }
+
+  return { get, key, save, saveConnection };
 }

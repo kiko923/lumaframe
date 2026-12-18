@@ -5,12 +5,14 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { referenceCountLimit, referenceSizeLimitMB } from '../shared/settings.mjs';
 
-export const defaultApiEndpoint = 'https://moonup.dev/v1';
-
 export function normalizeApiEndpoint(input) {
-  const url = typeof input === 'string' && URL.parse(input.trim());
-  if (!url || !['https:', 'http:'].includes(url.protocol)) {
-    throw new Error('请输入以 https:// 或 http:// 开头的 API 地址');
+  const address = typeof input === 'string' ? input.trim() : '';
+  if (!address) throw new Error('请填写 API 端点');
+  const explicit = address.includes('://') || /^https?:/i.test(address);
+  const endpoint = explicit ? address : `https://${address}`;
+  const url = URL.parse(endpoint);
+  if (!url || !/^https?:\/\/[^/\\\s]/i.test(endpoint)) {
+    throw new Error('请填写域名或完整的 HTTP、HTTPS 地址');
   }
   if (url.username || url.password || url.search || url.hash) {
     throw new Error('API 地址只能包含域名、端口和路径');
@@ -116,7 +118,7 @@ async function fetchModelList(apiKey, baseUrl) {
   return response.json();
 }
 
-export async function listImageModels(apiKey, baseUrl = defaultApiEndpoint) {
+export async function listImageModels(apiKey, baseUrl) {
   let payload;
   try {
     payload = await fetchModelList(apiKey, baseUrl);
@@ -165,7 +167,7 @@ function referenceList(reference) {
   return reference ? [reference] : [];
 }
 
-export async function requestImage(job, apiKey, reference, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000)) {
+export async function requestImage(job, apiKey, reference, baseUrl, signal = AbortSignal.timeout(600_000)) {
   const images = referenceList(reference);
   if (job.mode === 'edit' && !images.length) throw new Error('请先选择参考图');
   if (images.length > referenceCountLimit) throw new Error(`最多可选 ${referenceCountLimit} 张参考图`);
@@ -186,7 +188,8 @@ export async function requestImage(job, apiKey, reference, baseUrl = defaultApiE
     body = JSON.stringify(fields);
   }
   const endpoint = images.length ? 'edits' : 'generations';
-  const response = await fetch(`${normalizeApiEndpoint(baseUrl)}/images/${endpoint}`, {
+  const apiEndpoint = normalizeApiEndpoint(baseUrl);
+  const response = await fetch(`${apiEndpoint}/images/${endpoint}`, {
     method: 'POST', headers, body, signal,
   });
   if (!response.ok) throw await responseError(response, '生成失败', apiKey);
@@ -196,10 +199,10 @@ export async function requestImage(job, apiKey, reference, baseUrl = defaultApiE
   } catch {
     throw new Error('图片服务返回了无效的 JSON 响应');
   }
-  return decodeImage(await extractImage(payload, apiKey, baseUrl, signal));
+  return decodeImage(await extractImage(payload, apiKey, apiEndpoint, signal));
 }
 
-export function createBatch({ job, apiKey, reference, emit, registerImage, baseUrl = defaultApiEndpoint }) {
+export function createBatch({ job, apiKey, reference, emit, registerImage, baseUrl }) {
   let next = 1;
   let stopRequested = false;
   let successTime = 0;

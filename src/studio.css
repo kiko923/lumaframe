@@ -468,7 +468,7 @@ dialog::backdrop { background: #090b0bd1; }
 .dialog-heading, .dialog-actions { display: flex; align-items: center; gap: 8px; }
 .dialog-heading { justify-content: space-between; margin-bottom: 20px; }
 .dialog-heading h2 { font-size: 19px; }
-.connection-form > .field + .field { margin-top: 14px; }
+.connection-form > .field ~ .field { margin-top: 14px; }
 .dialog-actions { flex-wrap: wrap; margin-top: 18px; }
 .dialog-actions { justify-content: flex-end; }
 .update-dialog .dialog-heading { margin-bottom: 4px; }

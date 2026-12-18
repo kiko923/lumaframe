@@ -2,18 +2,24 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { readDraft } from '../shared/settings.mjs';
-import { defaultApiEndpoint, listImageModels, normalizeApiEndpoint } from './images.mjs';
+import { listImageModels, normalizeApiEndpoint } from './images.mjs';
+
+// 1.0 的密钥绑定到固定服务，1.1 起保存参数时也可能写入该地址。
+const legacyApiEndpoint = 'https://moonup.dev/v1';
 
 export function createSettings(file, initial, encryption) {
-  let state = { draft: initial, apiEndpoint: defaultApiEndpoint };
+  let state = { draft: initial, apiEndpoint: '' };
   let warning = '';
   let testing = false;
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const encryptedKey = typeof saved.encryptedKey === 'string' ? saved.encryptedKey : undefined;
+    const endpoint = saved.apiEndpoint ?? (encryptedKey ? legacyApiEndpoint : '');
+    const apiEndpoint = endpoint ? normalizeApiEndpoint(endpoint) : '';
     state = {
       draft: readDraft(saved.draft, initial),
-      apiEndpoint: normalizeApiEndpoint(saved.apiEndpoint ?? defaultApiEndpoint),
-      encryptedKey: typeof saved.encryptedKey === 'string' ? saved.encryptedKey : undefined,
+      apiEndpoint: !encryptedKey && apiEndpoint === legacyApiEndpoint ? '' : apiEndpoint,
+      encryptedKey,
     };
   } catch (error) {
     if (error.code !== 'ENOENT') warning = '读取本地配置失败，已载入默认设置';

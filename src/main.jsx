@@ -210,7 +210,7 @@ function UpdateDialog({ update, onClose }) {
 function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave, notify, children }) {
   const dialog = useRef(null);
   const input = useRef(null);
-  const [endpoint, setEndpoint] = useState(apiEndpoint);
+  const [endpoint, setEndpoint] = useState(() => apiEndpoint.replace(/\/v1$/, ''));
   const [key, setKey] = useState('');
   const [edited, setEdited] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -272,9 +272,10 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave, notify, childr
     </header>
     <form onSubmit={submit} aria-busy={working} className="connection-form">
       <Field label="API 端点">
-        <input ref={input} value={endpoint} required spellCheck="false" autoComplete="url"
-          placeholder="https://moonup.dev/v1" readOnly={working} onChange={event => setEndpoint(event.target.value)} />
+        <input ref={input} value={endpoint} required spellCheck="false" autoComplete="url" inputMode="url" aria-describedby="endpoint-hint"
+          placeholder="xxx.xxx" readOnly={working} onChange={event => setEndpoint(event.target.value)} />
       </Field>
+      <p className="field-note" id="endpoint-hint">填写域名即可，默认使用 HTTPS，自动补全 /v1。</p>
       <Field label="API Key">
         <span className="password-field">
           <input type={visible ? 'text' : 'password'} spellCheck="false" autoComplete="off" readOnly={working}

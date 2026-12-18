@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  appendReferences, createBatch, listImageModels, readReference, readSelectedReferences, requestImage,
+  appendReferences, createBatch, listImageModels, normalizeApiEndpoint, readReference, readSelectedReferences, requestImage,
 } from '../desktop/images.mjs';
 import { createSettings } from '../desktop/settings.mjs';
 import { createHistory } from '../desktop/history.mjs';
@@ -26,6 +26,38 @@ async function temporaryDirectory(context) {
   context.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }
+
+test('API 端点支持域名、端口和子路径，自动补全 HTTPS 和 /v1', () => {
+  for (const suffix of ['', '/', '/v1', '/v1/']) {
+    assert.equal(normalizeApiEndpoint(` api.example.com${suffix} `), 'https://api.example.com/v1');
+    assert.equal(normalizeApiEndpoint(`https://api.example.com${suffix}`), 'https://api.example.com/v1');
+    assert.equal(normalizeApiEndpoint(`api.example.com:8443/gateway${suffix}`), 'https://api.example.com:8443/gateway/v1');
+    assert.equal(normalizeApiEndpoint(`http://localhost:8080${suffix}`), 'http://localhost:8080/v1');
+  }
+  for (const invalid of ['', ' ', '/v1', 'https://', 'ftp://example.com', 'user@example.com', 'example.com?key=1', 'example.com#test']) {
+    assert.throws(() => normalizeApiEndpoint(invalid));
+  }
+});
+
+test('首次配置端点留空，旧版已保存的密钥仍关联原服务', async context => {
+  const directory = await temporaryDirectory(context);
+  const file = path.join(directory, 'settings.json');
+  const initial = defaults(directory);
+  const store = createSettings(file, initial, {});
+  assert.equal(store.get().apiEndpoint, '');
+  await assert.rejects(store.saveConnection('  ', 'sample-key'), /请填写 API 端点/);
+  store.save({ ...initial, prompt: '测试' });
+  const reopened = createSettings(file, initial, {});
+  assert.equal(reopened.get().apiEndpoint, '');
+  assert.equal(reopened.get().draft.prompt, '测试');
+  await writeFile(file, JSON.stringify({ apiEndpoint: 'https://moonup.dev/v1' }));
+  assert.equal(createSettings(file, initial, {}).get().apiEndpoint, '');
+  await writeFile(file, JSON.stringify({ encryptedKey: Buffer.from('encrypted').toString('base64') }));
+  const legacy = createSettings(file, initial, {});
+  assert.equal(legacy.get().hasKey, true);
+  assert.equal(legacy.get().apiEndpoint, 'https://moonup.dev/v1');
+  await assert.rejects(legacy.saveConnection('api.example.com'), /请输入此 API 地址的密钥/);
+});
 
 test('已有 JSON 保留参数，连接成功后才持久化端点和加密密钥', async context => {
   const directory = await temporaryDirectory(context);
@@ -55,7 +87,7 @@ test('已有 JSON 保留参数，连接成功后才持久化端点和加密密�
     draft: { prompt: '第一行\n第二行', count: '12', partialImages: '3', outputDir: directory },
   }));
   const store = createSettings(file, initial, encryption);
-  assert.equal(store.get().apiEndpoint, 'https://moonup.dev/v1');
+  assert.equal(store.get().apiEndpoint, '');
   assert.equal(store.get().draft.prompt, '第一行\n第二行');
   assert.equal(store.get().draft.count, '12');
   assert.equal(Object.hasOwn(store.get().draft, 'partialImages'), false);

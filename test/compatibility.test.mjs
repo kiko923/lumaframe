@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createBatch, listImageModels, requestImage } from '../desktop/images.mjs';
+import {
+  appendReferences, createBatch, listImageModels, readReference, readSelectedReferences, requestImage,
+} from '../desktop/images.mjs';
 import { createSettings } from '../desktop/settings.mjs';
 import { createHistory } from '../desktop/history.mjs';
 import { defaults, validateJob } from '../shared/settings.mjs';
+import { moveReference } from '../shared/references.mjs';
 
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Y1sAAAAASUVORK5CYII=', 'base64');
 
@@ -72,6 +75,115 @@ test('已有 JSON 保留参数，连接成功后才持久化端点和加密密�
   assert.equal((await reopened.saveConnection(`${url}/gateway/v1/`)).hasKey, true);
 });
 
+test('参考图支持小于 50 MB 的文件并校验大小边界', async context => {
+  const directory = await temporaryDirectory(context);
+  const file = path.join(directory, 'reference.png');
+  await writeFile(file, image);
+  await truncate(file, 49_999_999);
+  const reference = await readReference(file);
+  assert.equal(reference.blob.size, 49_999_999);
+  assert.equal(reference.blob.type, 'image/png');
+  await truncate(file, 50_000_000);
+  await assert.rejects(readReference(file), /参考图必须小于 50 MB/);
+});
+
+test('参考图按选择顺序追加和去重，超限或无效文件保留原选择', async context => {
+  const directory = await temporaryDirectory(context);
+  const files = ['b.png', 'a.png', 'c.png'].map(name => path.join(directory, name));
+  await Promise.all(files.map(file => writeFile(file, image)));
+  const first = await appendReferences([], files.slice(0, 2));
+  const { images, skipped } = await appendReferences(first.images, [files[1], files[2], files[2]]);
+  assert.equal(skipped, 2);
+  assert.deepEqual(images.map(entry => entry.file), files);
+  assert.deepEqual(images.slice(0, 2), first.images);
+  const invalid = path.join(directory, 'invalid.png');
+  await writeFile(invalid, 'invalid');
+  await assert.rejects(appendReferences(first.images, [files[2], invalid]), /invalid.png/);
+  const extra = Array.from({ length: 15 }, (_, i) => path.join(directory, `${i}.png`));
+  await assert.rejects(appendReferences(first.images, extra), /最多可选 16 张参考图，还可添加 14 张/);
+  assert.deepEqual(first.images.map(entry => entry.file), files.slice(0, 2));
+
+  const ids = images.map(item => item.id);
+  await assert.rejects(readSelectedReferences(images, []), /请先选择参考图/);
+  await assert.rejects(readSelectedReferences(images, [ids[0], ids[0], ids[2]]), /参考图列表已变化/);
+  await assert.rejects(readSelectedReferences(images, [ids[0], 'output', ids[2]]), /参考图列表已变化/);
+  await assert.rejects(readSelectedReferences(images, [...ids].reverse()), /参考图列表已变化/);
+  await truncate(files[1], image.length + 1);
+  await assert.rejects(readSelectedReferences(images, ids), /a.png 已变化/);
+});
+
+test('拖动参考图插入目标位置，上传内容与新编号一致', async context => {
+  const directory = await temporaryDirectory(context);
+  const files = ['a.png', 'b.png', 'c.png', 'd.png'].map(name => path.join(directory, name));
+  await Promise.all(files.map(file => writeFile(file, image)));
+  const { images } = await appendReferences([], files.slice(0, 3));
+  const [a, b, c] = images;
+  const first = moveReference(images, c.id, a.id);
+  assert.deepEqual(first, [c, a, b]);
+  assert.deepEqual(images, [a, b, c]);
+  assert.deepEqual(moveReference(first, c.id, b.id), images);
+  assert.deepEqual(moveReference(first, a.id, a.id), first);
+  assert.throws(() => moveReference(first, 'missing', a.id), /参考图列表已变化/);
+  assert.throws(() => moveReference(first, a.id, 'missing'), /参考图列表已变化/);
+  const { images: updated } = await appendReferences(first.filter(item => item !== a), [files[3]]);
+  assert.deepEqual(updated.map(item => item.name), ['c.png', 'b.png', 'd.png']);
+  await assert.rejects(readSelectedReferences(first, images.map(item => item.id)), /参考图列表已变化/);
+  const references = await readSelectedReferences(first, first.map(item => item.id));
+  const job = validateJob({ ...defaults(directory), mode: 'edit', prompt: '图 1 的人物，图 2 的衣服，图 3 的背景' });
+  let form;
+  const url = await listen(context, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    form = await new Response(Buffer.concat(chunks), { headers: request.headers }).formData();
+    response.end(JSON.stringify({ data: [{ b64_json: image.toString('base64') }] }));
+  });
+  await requestImage(job, 'test-key', references, url);
+  assert.equal(form.get('prompt'), job.prompt);
+  assert.deepEqual(form.getAll('image[]').map(file => file.name), ['c.png', 'a.png', 'b.png']);
+});
+
+test('并发图生图的每次请求都按编号提交 16 个 image[] 文件', async context => {
+  const directory = await temporaryDirectory(context);
+  const files = Array.from({ length: 16 }, (_, i) => path.join(directory, `图-${i + 1}.png`));
+  const bytes = files.map((_, i) => Buffer.concat([image, Buffer.alloc(i + 1, i)]));
+  await Promise.all(files.map((file, i) => writeFile(file, bytes[i])));
+  const { images } = await appendReferences([], files);
+  const reference = await readSelectedReferences(images, images.map(item => item.id));
+  const job = { ...validateJob(defaults(directory)), mode: 'edit', count: 3, concurrency: 2 };
+  const calls = [];
+  const url = await listen(context, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    calls.push({ url: request.url, headers: request.headers, body: Buffer.concat(chunks) });
+    response.end(JSON.stringify({ data: [{ b64_json: image.toString('base64') }] }));
+  });
+  await assert.rejects(requestImage(job, 'test-key', [], url), /请先选择参考图/);
+  await assert.rejects(requestImage(job, 'test-key', [...reference, reference[0]], url), /最多可选 16 张/);
+  const events = [];
+  const batch = createBatch({
+    job, reference, apiKey: 'test-key', baseUrl: url,
+    emit: entry => events.push(entry), registerImage: file => ({ file }),
+  });
+  await batch.run();
+  assert.equal(events.at(-1).stats.success, 3);
+  assert.equal(calls.length, 3);
+  for (const call of calls) {
+    assert.equal(call.url, '/v1/images/edits');
+    assert.equal(call.headers.authorization, 'Bearer test-key');
+    const form = await new Response(call.body, { headers: call.headers }).formData();
+    assert.equal(form.get('prompt'), job.prompt);
+    assert.equal(form.get('n'), '1');
+    assert.equal(form.has('image'), false);
+    const uploads = form.getAll('image[]');
+    assert.equal(uploads.length, 16);
+    for (const [index, upload] of uploads.entries()) {
+      assert.equal(upload.name, path.basename(files[index]));
+      assert.equal(upload.type, 'image/png');
+      assert.deepEqual(Buffer.from(await upload.arrayBuffer()), bytes[index]);
+    }
+  }
+});
+
 test('文生图使用 JSON 并保存 Base64，图生图使用 multipart 并下载图片 URL', async context => {
   const calls = [];
   const url = await listen(context, async (request, response) => {
@@ -94,7 +206,10 @@ test('文生图使用 JSON 并保存 Base64，图生图使用 multipart 并下�
     model: job.model, prompt: job.prompt, n: 1, quality: 'auto', output_format: 'png', size: '3840x2160',
   });
 
-  const reference = { name: 'reference.png', format: 'png', bytes: image };
+  const directory = await temporaryDirectory(context);
+  const file = path.join(directory, 'reference.png');
+  await writeFile(file, image);
+  const reference = await readReference(file);
   const edited = await requestImage({ ...job, size: 'auto', format: 'webp', compression: 72 }, 'test-key', reference, url + '/gateway');
   assert.deepEqual(edited.bytes, image);
   assert.equal(calls[1].url, '/gateway/v1/images/edits');

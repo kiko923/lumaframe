@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  ArrowDownRight, ArrowUpRight, Aperture, ChevronDown, ChevronLeft, ChevronRight, CircleAlert,
-  Copy, Eye, EyeOff, FolderOpen, History, Image, Images, LoaderCircle, RefreshCw, Scan, Settings2, Sparkles,
+  ArrowDownRight, ArrowUpRight, Aperture, ChevronDown, ChevronLeft, ChevronRight,
+  Copy, Download, Eye, EyeOff, FolderOpen, History, Image, ImagePlus, Images, LoaderCircle, RefreshCw, Scan, Settings2, Sparkles,
   Square, Terminal, X,
 } from 'lucide-react';
 import '@fontsource-variable/inter';
-import { builtInModels, defaults, formats, qualities, sizes } from '../shared/settings.mjs';
+import { builtInModels, defaults, formats, qualities, referenceCountLimit, referenceSizeLimitMB, sizes } from '../shared/settings.mjs';
+import { moveReference } from '../shared/references.mjs';
 import { HistoryDialog } from './HistoryDialog.jsx';
+import { Notifications, useNotifications } from './Notifications.jsx';
 import './studio.css';
 
 const api = window.studio;
@@ -52,7 +54,160 @@ function IconButton({ icon: Icon, label, ...props }) {
   return <button type="button" className="icon-button" title={label} aria-label={label} {...props}><Icon size={16} /></button>;
 }
 
-function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
+function ReferenceField({ images, pending, onAdd, onRemove, onMove }) {
+  const [drag, setDrag] = useState(null);
+  const keyboardTile = useRef(null);
+  const full = images.length >= referenceCountLimit;
+  const sortable = images.length > 1 && !pending;
+  const preview = drag ? moveReference(images, images[drag.from].id, images[drag.to].id) : images;
+
+  useLayoutEffect(() => {
+    if (pending || !keyboardTile.current) return;
+    keyboardTile.current.focus();
+    keyboardTile.current = null;
+  }, [images, pending]);
+
+  function beginDrag(event, index) {
+    if (!sortable || drag || event.button !== 0 || !event.isPrimary || event.target.closest('button')) return;
+    event.preventDefault();
+    const grid = event.currentTarget.parentElement;
+    const rect = event.currentTarget.getBoundingClientRect();
+    grid.focus({ preventScroll: true });
+    grid.setPointerCapture(event.pointerId);
+    setDrag({
+      pointerId: event.pointerId, from: index, to: index,
+      dx: event.clientX - rect.left, dy: event.clientY - rect.top,
+      left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+    });
+  }
+
+  function targetIndex(event) {
+    const element = document.elementFromPoint(event.clientX, event.clientY);
+    if (element === event.currentTarget) return drag.to;
+    const tile = element?.closest('li');
+    return tile?.parentElement === event.currentTarget ? Number(tile.dataset.index) : -1;
+  }
+
+  function dragOver(event) {
+    if (drag?.pointerId !== event.pointerId) return;
+    const index = targetIndex(event);
+    setDrag({ ...drag, to: index < 0 ? drag.to : index, left: event.clientX - drag.dx, top: event.clientY - drag.dy });
+  }
+
+  function drop(event) {
+    if (drag?.pointerId !== event.pointerId) return;
+    const index = targetIndex(event);
+    setDrag(null);
+    if (sortable && index >= 0 && index !== drag.from) onMove(drag.from, index);
+  }
+
+  function handleKey(event) {
+    if (drag) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.currentTarget.releasePointerCapture(drag.pointerId);
+        setDrag(null);
+      }
+      return;
+    }
+    const tile = event.target;
+    if (!sortable || !tile.matches('li')) return;
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -4, ArrowDown: 4 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const from = Number(tile.dataset.index);
+    const to = from + step;
+    if (!images[to]) return;
+    keyboardTile.current = tile;
+    onMove(from, to);
+  }
+
+  return <section className="reference-field" aria-label="参考图" aria-busy={pending}>
+    {images.length === 0 ? (
+      <button type="button" className="reference-button" onClick={onAdd} disabled={pending}>
+        <ImagePlus size={21} />
+        <span>
+          <strong>选择参考图 · 最多可选 {referenceCountLimit} 张</strong>
+          <small>PNG / JPEG / WebP / GIF · 每张小于 {referenceSizeLimitMB} MB</small>
+        </span>
+      </button>
+    ) : <>
+      <div className="reference-toolbar">
+        <h2 aria-live="polite">参考图 <span>{images.length} / {referenceCountLimit}</span></h2>
+        <button type="button" className="quiet-button" onClick={() => onRemove(null)} disabled={pending || Boolean(drag)}>清空</button>
+        <button type="button" className="quiet-button" onClick={onAdd} disabled={pending || full || Boolean(drag)}>
+          <ImagePlus size={14} /> {full ? '已达上限' : '添加图片'}
+        </button>
+      </div>
+      <ol className="reference-grid" tabIndex={-1} aria-label="参考图上传顺序"
+        data-sorting={Boolean(drag)} onKeyDown={handleKey}
+        onPointerMove={dragOver} onPointerUp={drop} onLostPointerCapture={() => setDrag(null)}>
+        {preview.map((image, index) => (
+          <li key={image.id} data-index={index} tabIndex={sortable ? 0 : undefined}
+            data-drop={drag?.to === index} onPointerDown={event => beginDrag(event, index)}
+            aria-describedby={sortable ? 'reference-order-hint' : undefined}
+            aria-label={`图 ${index + 1} · ${image.name}`}
+            title={`图 ${index + 1} · ${image.name} · ${Math.ceil(image.bytes / 1024)} KB`}>
+            <img src={`${image.url}?thumbnail`} alt={image.name} draggable={false} />
+            <span aria-hidden="true">{index + 1}</span>
+            <IconButton icon={X} label={`移除参考图 ${index + 1} · ${image.name}`}
+              onClick={() => onRemove(image.id)} disabled={pending || Boolean(drag)} />
+          </li>
+        ))}
+      </ol>
+      {images.length > 1 && <p className="field-note" id="reference-order-hint">
+        {drag ? `图 ${drag.from + 1} → 图 ${drag.to + 1} · 按 Esc 取消` : '拖动缩略图或用方向键排序，按编号上传。'}
+      </p>}
+      {drag && <img className="reference-drag" src={`${images[drag.from].url}?thumbnail`} alt=""
+        style={{ left: drag.left, top: drag.top, width: drag.width, height: drag.height }} />}
+    </>}
+  </section>;
+}
+
+function UpdateDialog({ update, onClose }) {
+  const dialog = useRef(null);
+  const [opening, setOpening] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  async function download() {
+    setOpening(true);
+    try {
+      await api.downloadUpdate();
+      onClose();
+    } catch {
+      setFailed(true);
+      setOpening(false);
+    }
+  }
+
+  return <dialog className="update-dialog" ref={dialog} aria-labelledby="update-title" onCancel={onClose}>
+    <header className="dialog-heading">
+      <h2 id="update-title">发现新版本 <span>v{update.version}</span></h2>
+      <IconButton icon={X} label="关闭更新提示" onClick={onClose} />
+    </header>
+    <p>当前使用 LumaFrame v{update.currentVersion}</p>
+    {update.notes.length > 0 && <ul>
+      {update.notes.map((note, index) => <li key={index}>{note}</li>)}
+    </ul>}
+    <p className="field-note">浏览器将从 GitHub 下载安装包。下载完成后，运行安装包即可更新。</p>
+    {failed && <p className="notice" role="alert">无法打开浏览器，请复制下载地址手动打开。{update.downloadUrl}</p>}
+    <div className="dialog-actions">
+      <button type="button" className="quiet-button" onClick={onClose}>稍后再说</button>
+      <button type="button" className="primary-button" disabled={opening} onClick={download}>
+        <Download size={16} />{opening ? '正在打开浏览器' : '下载安装包'}
+      </button>
+    </div>
+  </dialog>;
+}
+
+function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave, notify, children }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const [endpoint, setEndpoint] = useState(apiEndpoint);
@@ -79,6 +234,7 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
       onClose();
     } catch (failure) {
       setError(failure.message);
+      notify('error', '连接验证失败', failure.message, 'connection');
     } finally {
       setWorking(false);
     }
@@ -97,6 +253,7 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
         setKey(await api.revealKey());
       } catch (failure) {
         setError(failure.message);
+        notify('error', '无法读取 API Key', failure.message);
         return;
       } finally {
         setWorking(false);
@@ -128,7 +285,7 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
         </span>
       </Field>
       <p className="field-note">保存前会请求模型列表验证连接。通过后由 Windows 加密保存密钥。</p>
-      {error && <p className="notice" role="alert">{error}</p>}
+      {error && <p className="notice">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="quiet-button" onClick={onClose} disabled={working}>取消</button>
         <button type="submit" className="primary-button" disabled={working}>
@@ -136,6 +293,7 @@ function ConnectionDialog({ apiEndpoint, hasKey, onClose, onSave }) {
         </button>
       </div>
     </form>
+    {children}
   </dialog>;
 }
 
@@ -220,12 +378,14 @@ function App() {
   const [apiEndpoint, setApiEndpoint] = useState('');
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState(null);
   const [customModel, setCustomModel] = useState(false);
   const [remoteModels, setRemoteModels] = useState([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelFeedback, setModelFeedback] = useState(null);
-  const [reference, setReference] = useState(null);
-  const [notice, setNotice] = useState('');
+  const [references, setReferences] = useState([]);
+  const [changingReferences, setChangingReferences] = useState(false);
+  const { items, notify, dismiss } = useNotifications();
   const [phase, setPhase] = useState('idle');
   const [stats, setStats] = useState(emptyStats);
   const [logs, setLogs] = useState([]);
@@ -235,16 +395,18 @@ function App() {
   const form = useRef(null);
   const prompt = useRef(null);
   const busy = ['starting', 'running', 'stopping'].includes(phase);
+  const showUpdate = availableUpdate && loaded && !connectionOpen && !historyOpen && !busy && !changingReferences;
   const done = stats.success + stats.failed;
   const selected = results.find(item => item.id === selectedId) ?? results.at(-1);
   const modelOptions = [...new Set([...builtInModels, ...remoteModels])];
   const editingModel = customModel || !modelOptions.includes(draft.model);
   const update = name => event => setDraft(value => ({ ...value, [name]: event.target.value }));
   const toggleLog = () => setLogOpen(value => !value);
+  const notifications = <Notifications items={items} dismiss={dismiss} />;
 
   useEffect(() => {
     if (!api) {
-      setNotice('请从 LumaFrame 桌面应用打开工作台');
+      notify('error', '请从 LumaFrame 桌面应用打开工作台');
       return;
     }
     const unsubscribe = api.onBatch(event => {
@@ -255,60 +417,139 @@ function App() {
         setSelectedId(null);
       }
       if (event.result) setResults(current => [...current, event.result]);
-      if (event.phase === 'finished' && event.stats?.failed && !event.stats.success) setLogOpen(true);
+      if (event.phase === 'finished' || event.phase === 'stopped') {
+        const summary = event.stats;
+        if (!summary) {
+          setLogOpen(true);
+          notify('error', event.log?.message || '生成意外结束', undefined, 'batch');
+        } else {
+          const { success, failed, skipped } = summary;
+          const detail = [
+            `已保存 ${success} 张`,
+            failed && `失败 ${failed} 张`,
+            skipped && `跳过 ${skipped} 张`,
+          ].filter(Boolean).join(' · ');
+          if (event.phase === 'stopped') {
+            notify('warning', '生成已停止', detail, 'batch');
+          } else if (failed && !success) {
+            setLogOpen(true);
+            notify('error', '生成失败', `${detail}。请查看运行日志。`, 'batch');
+          } else if (failed) {
+            notify('warning', '生成结束，部分请求失败', detail, 'batch');
+          } else {
+            notify('success', '生成完成', detail, 'batch');
+          }
+        }
+      }
       if (event.log) setLogs(current => event.reset ? [event.log] : [event.log, ...current]);
     });
+    api.checkForUpdate().then(setAvailableUpdate).catch(() => setAvailableUpdate(null));
     api.load().then(value => {
       setDraft(value.draft);
+      setReferences(value.references);
       setDefaultOutputDir(value.defaultOutputDir);
       setHasKey(value.hasKey);
       setApiEndpoint(value.apiEndpoint);
-      setNotice(value.warning);
+      if (value.warning) notify('warning', value.warning);
       setLoaded(true);
-    }).catch(error => setNotice(error.message));
+    }).catch(error => notify('error', '无法读取设置', error.message));
     return unsubscribe;
-  }, []);
+  }, [notify]);
 
   useEffect(() => {
     function shortcut(event) {
-      if (event.ctrlKey && event.key === 'Enter' && !busy && loaded && !connectionOpen && !historyOpen) {
+      if (event.ctrlKey && event.key === 'Enter' && !busy && loaded && !document.querySelector('dialog[open]')) {
         event.preventDefault();
         form.current?.requestSubmit();
       }
     }
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
-  }, [busy, loaded, connectionOpen, historyOpen]);
+  }, [busy, loaded]);
 
-  async function action(run) {
+  async function action(errorTitle, run, group) {
     try {
-      setNotice('');
       await run();
     } catch (error) {
-      setNotice(error.message);
+      notify('error', errorTitle, error.message, group);
+    }
+  }
+
+  function copyResult(entry) {
+    return action('复制图片失败', async () => {
+      await copyImage(entry);
+      notify('success', '图片已复制', '可在微信中按 Ctrl+V 粘贴。', 'copy');
+    }, 'copy');
+  }
+
+  async function addReferences() {
+    setChangingReferences(true);
+    try {
+      const selection = await api.chooseReferences();
+      if (!selection) return;
+      setReferences(selection.images);
+      if (selection.skipped) {
+        notify('warning', `已跳过 ${selection.skipped} 张重复参考图`, undefined, 'references');
+      } else {
+        notify('success', `已选 ${selection.images.length} 张参考图`, '每次生成都会按编号提交全部参考图。', 'references');
+      }
+    } catch (error) {
+      notify('error', '无法添加参考图', error.message, 'references');
+    } finally {
+      setChangingReferences(false);
+    }
+  }
+
+  async function removeReference(id) {
+    setChangingReferences(true);
+    try {
+      const remaining = await api.removeReference(id);
+      setReferences(remaining);
+      notify('success', remaining.length ? `已移除参考图，还剩 ${remaining.length} 张` : '已清空参考图', undefined, 'references');
+    } catch (error) {
+      notify('error', '无法移除参考图', error.message, 'references');
+    } finally {
+      setChangingReferences(false);
+    }
+  }
+
+  async function reorderReferences(from, to) {
+    setChangingReferences(true);
+    try {
+      const ordered = await api.moveReference(references[from].id, references[to].id);
+      setReferences(ordered);
+      notify('success', `图 ${from + 1} 已移到第 ${to + 1} 位`, '提示词请使用调整后的编号。', 'references');
+    } catch (error) {
+      notify('error', '无法调整参考图顺序', error.message, 'references');
+    } finally {
+      setChangingReferences(false);
     }
   }
 
   async function start(event) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || changingReferences) return;
     if (!hasKey) {
       setConnectionOpen(true);
       return;
     }
     if (!draft.prompt.trim()) {
-      setNotice('请输入提示词');
+      notify('warning', '请输入提示词');
       prompt.current?.focus();
       return;
     }
 
-    setNotice('');
+    if (draft.mode === 'edit' && !references.length) {
+      notify('warning', '请先选择参考图', undefined, 'references');
+      return;
+    }
     setPhase('starting');
     try {
-      await api.start(draft, reference?.id);
+      const referenceIds = draft.mode === 'edit' ? references.map(image => image.id) : [];
+      await api.start(draft, referenceIds);
     } catch (error) {
       setPhase('idle');
-      setNotice(error.message);
+      notify('error', '无法开始生成', error.message, 'batch');
     }
   }
 
@@ -323,10 +564,14 @@ function App() {
     try {
       const ids = await api.listModels();
       setRemoteModels(ids);
-      setModelFeedback({ text: ids.length
-        ? `已获取 ${ids.length} 个生图模型。`
-        : '服务未返回可用的 GPT Image 模型。你仍可选择内置模型或手动输入。' });
+      if (ids.length) {
+        notify('success', `已获取 ${ids.length} 个生图模型`, undefined, 'models');
+      } else {
+        notify('warning', '服务未返回可用的 GPT Image 模型', '可选择内置模型或手动输入。', 'models');
+        setModelFeedback({ text: '可选择内置模型或手动输入。' });
+      }
     } catch (error) {
+      notify('error', '无法获取模型', error.message, 'models');
       setModelFeedback({ text: error.message, error: true });
     } finally {
       setFetchingModels(false);
@@ -359,20 +604,11 @@ function App() {
                 <Image size={16} /> 图生图
               </button>
             </div>
-            {draft.mode === 'edit' && <div className="reference-field">
-              <button type="button" className="reference-button" onClick={() => action(async () => {
-                const image = await api.chooseReference();
-                if (image) setReference(image);
-              })}>
-                {reference ? <img src={`${reference.url}?thumbnail`} alt="" /> : <Image size={21} />}
-                <span><strong>{reference?.name ?? '选择参考图'}</strong>
-                  <small>{reference ? `${Math.ceil(reference.bytes / 1024)} KB · 点击更换` : 'PNG / JPEG / WebP / GIF · 4 MB 以内'}</small></span>
-                <ArrowUpRight size={15} />
-              </button>
-              {reference && <IconButton icon={X} label="移除参考图" onClick={() => setReference(null)} />}
-            </div>}
+            {draft.mode === 'edit' && <ReferenceField images={references} pending={changingReferences || busy}
+              onAdd={addReferences} onRemove={removeReference} onMove={reorderReferences} />}
             <Field label="提示词"><textarea ref={prompt} value={draft.prompt} onChange={update('prompt')}
-              placeholder="描述你想要的画面…" rows={4} /></Field>
+              placeholder={draft.mode === 'edit' && references.length > 1 ? '例如，保留图 1 的人物，使用图 2 的背景…' : '描述你想要的画面…'}
+              rows={4} /></Field>
             <section className="form-section" aria-labelledby="image-fields">
               <h2 id="image-fields"><Settings2 size={16} /> 图像参数</h2>
               <div className="model-field">
@@ -383,7 +619,8 @@ function App() {
                     {fetchingModels ? '正在获取' : '获取模型'}
                   </button>
                 </div>
-                <Select id="model-choice" value={editingModel ? '' : draft.model} onChange={event => {
+                <Select id="model-choice" aria-describedby={modelFeedback ? 'model-feedback' : undefined}
+                  value={editingModel ? '' : draft.model} onChange={event => {
                   const model = event.target.value;
                   setCustomModel(!model);
                   setDraft(value => ({ ...value, model }));
@@ -394,8 +631,8 @@ function App() {
                 {editingModel && <Field label="自定义模型 ID">
                   <input value={draft.model} onChange={update('model')} placeholder="输入模型 ID" spellCheck="false" />
                 </Field>}
-                {modelFeedback && <p className={`model-feedback${modelFeedback.error ? ' model-error' : ''}`}
-                  role={modelFeedback.error ? 'alert' : 'status'}>{modelFeedback.text}</p>}
+                {modelFeedback && <p id="model-feedback" className={`model-feedback${modelFeedback.error ? ' model-error' : ''}`}>
+                  {modelFeedback.text}</p>}
               </div>
               <Field label="尺寸预设"><Select value={draft.size} onChange={update('size')}>
                 {sizes.map(([value, name]) => <option key={value} value={value}>
@@ -427,16 +664,16 @@ function App() {
               <Field label="输出目录">
                 <span className="folder-field"><input value={draft.outputDir} placeholder={defaultOutputDir}
                   title={draft.outputDir || defaultOutputDir} onChange={update('outputDir')} />
-                  <IconButton icon={FolderOpen} label="选择输出目录" onClick={() => action(async () => {
+                  <IconButton icon={FolderOpen} label="选择输出目录" onClick={() => action('无法选择输出目录', async () => {
                     const folder = await api.chooseFolder(draft.outputDir);
                     if (folder) setDraft(value => ({ ...value, outputDir: folder }));
                   })} /></span>
               </Field>
               <div className="folder-actions">
-                <button type="button" className="quiet-button" onClick={() => action(async () => {
+                <button type="button" className="quiet-button" onClick={() => action('无法保存参数', async () => {
                   await api.save(draft);
-                  setNotice('参数已保存');
-                })}><ArrowDownRight size={15} /> 保存参数</button>
+                  notify('success', '参数已保存', undefined, 'parameters');
+                }, 'parameters')}><ArrowDownRight size={15} /> 保存参数</button>
                 {draft.outputDir.trim() ? <button type="button" className="quiet-button"
                   onClick={() => setDraft(value => ({ ...value, outputDir: '' }))}>恢复默认</button>
                   : <p className="field-note">默认保存在 output 文件夹</p>}
@@ -444,22 +681,20 @@ function App() {
             </section>
           </fieldset>
           <div className="compose-actions">
-            {notice && <p className="notice" role="status"><CircleAlert size={16} />{notice}
-              <IconButton icon={X} label="关闭提示" onClick={() => setNotice('')} /></p>}
-            <button type="submit" className="primary-button generate-button" disabled={busy || !loaded}>
+            <button type="submit" className="primary-button generate-button" disabled={busy || !loaded || changingReferences}>
               {busy ? <LoaderCircle className="spin" size={18} /> : <Sparkles size={18} />}
               {busy ? phaseLabels[phase] : '开始生成'}
               {!busy && <kbd>Ctrl ↵</kbd>}
             </button>
             {busy && <button type="button" className="quiet-button stop-button" disabled={phase !== 'running'}
-              onClick={() => action(() => api.stop())}><Square size={13} /> 停止队列</button>}
+              onClick={() => action('无法停止队列', () => api.stop())}><Square size={13} /> 停止队列</button>}
           </div>
         </form>
       </aside>
       <Canvas selected={selected} results={results} busy={busy} onSelect={setSelectedId}
-        onCopy={entry => action(async () => { await copyImage(entry); setNotice('图片已复制，可以粘贴到微信'); })}
-        onOpenFolder={() => action(() => api.openFolder(draft.outputDir))}
-        onReveal={id => action(() => api.revealImage(id))} onLog={toggleLog} logOpen={logOpen} logs={logs} />
+        onCopy={copyResult}
+        onOpenFolder={() => action('无法打开输出目录', () => api.openFolder(draft.outputDir))}
+        onReveal={id => action('无法定位图片', () => api.revealImage(id))} onLog={toggleLog} logOpen={logOpen} logs={logs} />
     </main>
     <footer className="status-bar">
       <span className="status-phase" role="status"><span className={`connection-dot ${busy ? 'configured' : ''}`} />{phaseLabels[phase]}</span>
@@ -472,20 +707,22 @@ function App() {
         <span>平均 <b>{stats.success ? `${stats.average.toFixed(1)} 秒` : '—'}</b></span>
       </div>
     </footer>
-    {connectionOpen && <ConnectionDialog apiEndpoint={apiEndpoint} hasKey={hasKey} onClose={() => setConnectionOpen(false)}
+    {!connectionOpen && !historyOpen && notifications}
+    {showUpdate && <UpdateDialog update={availableUpdate} onClose={() => setAvailableUpdate(null)} />}
+    {connectionOpen && <ConnectionDialog apiEndpoint={apiEndpoint} hasKey={hasKey} notify={notify} onClose={() => setConnectionOpen(false)}
       onSave={async (endpoint, key) => {
         const value = await api.connect(endpoint, key);
         setHasKey(value.hasKey);
         setApiEndpoint(value.apiEndpoint);
         setRemoteModels(value.models);
         setModelFeedback(null);
-        setNotice('连接验证通过，设置已保存');
-      }} />}
-    {historyOpen && <HistoryDialog onClose={() => setHistoryOpen(false)} copyImage={copyImage}
+        notify('success', '连接设置已保存', 'API 连接验证通过。', 'connection');
+      }}>{notifications}</ConnectionDialog>}
+    {historyOpen && <HistoryDialog onClose={() => setHistoryOpen(false)} onCopy={copyResult} notify={notify}
       onRemoved={ids => {
         setResults(items => items.filter(item => !ids.has(item.id)));
         setSelectedId(id => ids.has(id) ? null : id);
-      }} />}
+      }}>{notifications}</HistoryDialog>}
   </div>;
 }
 

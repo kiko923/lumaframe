@@ -23,6 +23,8 @@ export const sizes = [
 
 export const qualities = { auto: '自动', low: '低', medium: '中', high: '高' };
 export const formats = ['png', 'jpeg', 'webp'];
+export const referenceSizeLimitMB = 50;
+export const referenceCountLimit = 16;
 
 export function defaults(outputDir) {
   return {

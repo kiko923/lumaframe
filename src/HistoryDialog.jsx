@@ -4,7 +4,7 @@ import { ArrowUpRight, Copy, History, Image, Trash2, X } from 'lucide-react';
 const dateKey = new Intl.DateTimeFormat('sv-SE');
 const displayTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function HistoryDialog({ onClose, onRemoved, copyImage }) {
+export function HistoryDialog({ onClose, onRemoved, onCopy, notify, children }) {
   const dialog = useRef(null);
   const [entries, setEntries] = useState([]);
   const [loaded, setLoaded] = useState(false);
@@ -14,7 +14,7 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
   const [checked, setChecked] = useState(new Set());
   const [pending, setPending] = useState([]);
   const [deleting, setDeleting] = useState(false);
-  const [feedback, setFeedback] = useState('');
+  const [loadError, setLoadError] = useState('');
   const invalidRange = start && end && start > end;
   const visible = invalidRange ? [] : entries.filter(entry => {
     const day = dateKey.format(entry.createdAt);
@@ -27,27 +27,21 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
     const returnFocus = document.activeElement;
     const element = dialog.current;
     element.showModal();
-    window.studio.listHistory().then(setEntries).catch(error => setFeedback(error.message))
+    window.studio.listHistory().then(setEntries).catch(error => {
+      setLoadError(error.message);
+      notify('error', '无法读取生成历史', error.message);
+    })
       .finally(() => setLoaded(true));
     return () => {
       element.close();
       returnFocus?.focus();
     };
-  }, []);
+  }, [notify]);
 
   function setDate(setter, value) {
     setter(value);
     setChecked(new Set());
     setPending([]);
-  }
-
-  async function copy(entry) {
-    try {
-      await copyImage(entry);
-      setFeedback('图片已复制，可以粘贴到微信');
-    } catch (error) {
-      setFeedback(error.message);
-    }
   }
 
   async function remove() {
@@ -58,12 +52,15 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
       setEntries(list => list.filter(entry => !removedIds.has(entry.id)));
       setChecked(ids => new Set([...ids].filter(id => !removedIds.has(id))));
       onRemoved(removedIds);
-      setFeedback(failed.length
-        ? `已删除 ${removed.length} 张，${failed.length} 张无法移到回收站，请检查文件权限。`
-        : `已删除 ${removed.length} 张图片。`);
+      if (failed.length) {
+        notify('warning', removed.length ? '部分图片未能删除' : '图片未能删除',
+          `已删除 ${removed.length} 张，${failed.length} 张无法移到回收站。请检查文件权限。`, 'delete');
+      } else {
+        notify('success', `已删除 ${removed.length} 张图片`, '图片已移到回收站。', 'delete');
+      }
       setPending([]);
     } catch (error) {
-      setFeedback(error.message);
+      notify('error', '无法删除图片', error.message, 'delete');
     } finally {
       setDeleting(false);
     }
@@ -78,7 +75,7 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
     if (event.ctrlKey && event.key.toLowerCase() === 'c' && current
       && !event.target.matches('input[type="date"]') && !window.getSelection()?.toString()) {
       event.preventDefault();
-      void copy(current);
+      void onCopy(current);
     }
   }}>
     <header className="dialog-heading">
@@ -115,7 +112,8 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
               <span><strong>{entry.prompt || entry.name}</strong><small>{displayTime.format(entry.createdAt)}</small></span>
             </button>
           </div>)}
-          {!visible.length && <p className="history-empty">{invalidRange ? '开始日期须早于或等于结束日期' : loaded ? '此日期范围暂无记录' : '正在读取历史'}</p>}
+          {!visible.length && <p className="history-empty">{loadError || (invalidRange
+            ? '开始日期须早于或等于结束日期' : loaded ? '此日期范围暂无记录' : '正在读取历史')}</p>}
         </div>
       </section>
       <section className="history-preview" aria-label="历史图片预览">
@@ -123,9 +121,11 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
           <div className="history-image"><img key={current.id} src={current.url} alt={current.name} /></div>
           <p className="history-caption">{current.model} · {current.format.toUpperCase()} · {Math.max(1, Math.round(current.bytes / 1024))} KB</p>
           <div className="history-actions">
-            <button type="button" className="quiet-button" onClick={() => copy(current)}><Copy size={15} /> 复制图片</button>
+            <button type="button" className="quiet-button" onClick={() => onCopy(current)}><Copy size={15} /> 复制图片</button>
             <button type="button" className="icon-button" aria-label="在资源管理器中显示" title="在资源管理器中显示"
-              onClick={() => window.studio.revealImage(current.id).catch(error => setFeedback(error.message))}><ArrowUpRight size={16} /></button>
+              onClick={() => window.studio.revealImage(current.id).catch(error => {
+                notify('error', '无法定位图片', error.message);
+              })}><ArrowUpRight size={16} /></button>
             <button type="button" className="quiet-button history-delete" disabled={deleting}
               onClick={() => setPending([current.id])}><Trash2 size={15} /> 删除图片</button>
           </div>
@@ -139,6 +139,6 @@ export function HistoryDialog({ onClose, onRemoved, copyImage }) {
         {deleting ? '正在删除' : '确认删除'}
       </button>
     </div>}
-    {feedback && <p className="history-feedback" role="status">{feedback}</p>}
+    {children}
   </dialog>;
 }

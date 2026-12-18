@@ -5,13 +5,16 @@ import { access, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaults, readDraft, validateJob } from '../shared/settings.mjs';
-import { createBatch, listImageModels, readReference } from './images.mjs';
+import { moveReference } from '../shared/references.mjs';
+import { appendReferences, createBatch, listImageModels, readSelectedReferences } from './images.mjs';
 import { createSettings } from './settings.mjs';
 import { createHistory } from './history.mjs';
+import { checkForUpdate } from './updates.mjs';
 
 const page = new URL('../dist/index.html', import.meta.url);
-const paths = new Map();
-let referenceId;
+const sessionOutputs = new Map();
+let references = [];
+let choosingReferences = false;
 let window;
 let settings;
 let history;
@@ -24,7 +27,7 @@ protocol.registerSchemesAsPrivileged([
 
 function registerImage(file, format) {
   const id = randomUUID();
-  paths.set(id, { file, format });
+  sessionOutputs.set(id, { file, format });
   return { id, url: `lumaframe://images/${id}` };
 }
 
@@ -33,7 +36,7 @@ function publicImage({ file, ...entry }) {
 }
 
 function imageById(id) {
-  return history.get(id) ?? paths.get(id);
+  return history.get(id) ?? sessionOutputs.get(id) ?? references.find(item => item.id === id);
 }
 
 function recordImage(file, details) {
@@ -90,7 +93,21 @@ function installHandlers(initial, defaultOutputDir) {
     }
   });
 
-  handle('settings:get', () => ({ ...settings.get(), defaultOutputDir }));
+  const startupUpdate = checkForUpdate(app.getVersion());
+  let updateShown = false;
+  handle('updates:check', async () => {
+    const update = await startupUpdate;
+    if (!update || updateShown) return null;
+    updateShown = true;
+    return update;
+  });
+  handle('updates:download', async () => {
+    const update = await startupUpdate;
+    if (!update) throw new Error('当前没有可下载的更新');
+    await shell.openExternal(update.downloadUrl);
+  });
+
+  handle('settings:get', () => ({ ...settings.get(), defaultOutputDir, references: references.map(publicImage) }));
   handle('settings:reveal-key', () => settings.key());
   handle('models:list', async () => {
     const key = settings.key();
@@ -112,17 +129,31 @@ function installHandlers(initial, defaultOutputDir) {
     return filePaths[0];
   });
   handle('dialog:reference', async () => {
-    const { filePaths } = await dialog.showOpenDialog(window, {
-      properties: ['openFile'],
-      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
-    });
-    if (!filePaths.length) return null;
-    const [file] = filePaths;
-    const image = await readReference(file);
-    paths.delete(referenceId);
-    const result = registerImage(file, image.format);
-    referenceId = result.id;
-    return { ...result, name: image.name, bytes: image.bytes.length };
+    if (choosingReferences || preparing || activeBatch) throw new Error('请稍后再添加参考图');
+    choosingReferences = true;
+    try {
+      const { filePaths } = await dialog.showOpenDialog(window, {
+        title: '选择参考图（可多选）',
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      });
+      if (!filePaths.length) return null;
+      const { images, skipped } = await appendReferences(references, filePaths);
+      references = images;
+      return { images: references.map(publicImage), skipped };
+    } finally {
+      choosingReferences = false;
+    }
+  });
+  handle('references:remove', id => {
+    if (choosingReferences || preparing || activeBatch) throw new Error('请稍后再移除参考图');
+    references = id === null ? [] : references.filter(item => item.id !== id);
+    return references.map(publicImage);
+  });
+  handle('references:move', (sourceId, targetId) => {
+    if (choosingReferences || preparing || activeBatch) throw new Error('请稍后再调整参考图顺序');
+    references = moveReference(references, sourceId, targetId);
+    return references.map(publicImage);
   });
 
   handle('files:folder', async folder => {
@@ -150,8 +181,9 @@ function installHandlers(initial, defaultOutputDir) {
     return clipboard.write([new ClipboardItem({ 'image/png': new Blob([bitmap.toPNG()], { type: 'image/png' }) })]);
   });
 
-  handle('batch:start', async (draft, selectedReference) => {
+  handle('batch:start', async (draft, referenceIds) => {
     if (activeBatch || preparing) throw new Error('当前批次仍在运行');
+    if (choosingReferences) throw new Error('正在读取参考图，请稍后再试');
     preparing = true;
     try {
       const clean = readDraft(draft, initial);
@@ -159,12 +191,7 @@ function installHandlers(initial, defaultOutputDir) {
       const key = settings.key();
       if (!key) throw new Error('请先在连接设置中保存 API Key');
       const baseUrl = settings.get().apiEndpoint;
-      let reference;
-      if (job.mode === 'edit') {
-        const file = selectedReference === referenceId && paths.get(referenceId)?.file;
-        if (!file) throw new Error('请先选择输入图片');
-        reference = await readReference(file);
-      }
+      const reference = job.mode === 'edit' ? await readSelectedReferences(references, referenceIds) : undefined;
       try {
         await mkdir(job.outputDir, { recursive: true });
         await access(job.outputDir, constants.W_OK);
@@ -172,9 +199,7 @@ function installHandlers(initial, defaultOutputDir) {
         throw new Error('无法写入输出目录，请选择有写入权限的文件夹');
       }
       settings.save(clean);
-      for (const id of paths.keys()) {
-        if (id !== referenceId) paths.delete(id);
-      }
+      sessionOutputs.clear();
       activeBatch = createBatch({ job, apiKey: key, reference, emit, registerImage: recordImage, baseUrl });
       void activeBatch.run().catch(() => {
         emit({ phase: 'finished', log: { time: Date.now(), level: 'error', message: '队列意外结束' } });

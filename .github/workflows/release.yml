@@ -34,6 +34,10 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $manifest = Get-Content -Raw version.json | ConvertFrom-Json
+          if ($manifest.version -cne $version) {
+            throw "version.json must match package.json version $version."
+          }
           if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME must match package.json version v$version."
           }
@@ -42,12 +46,16 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run dist:win
+      - run: Copy-Item -LiteralPath version.json -Destination release/version.json
+        shell: pwsh
 
       - name: Upload Windows installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LumaFrame-Windows-x64
-          path: release/${{ steps.package.outputs.installer }}
+          path: |
+            release/${{ steps.package.outputs.installer }}
+            release/version.json
           if-no-files-found: error
           compression-level: 0
 
@@ -70,5 +78,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           INSTALLER: ${{ needs.build.outputs.installer }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "installer/$INSTALLER" \
-            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          jq -r '.notes[] | "- " + .' installer/version.json > release-notes.md
+          gh release create "$GITHUB_REF_NAME" "installer/$INSTALLER" installer/version.json \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md

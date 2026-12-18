@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { open, rm, writeFile } from 'node:fs/promises';
+import { openAsBlob } from 'node:fs';
+import { rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { referenceCountLimit, referenceSizeLimitMB } from '../shared/settings.mjs';
 
 export const defaultApiEndpoint = 'https://moonup.dev/v1';
 
@@ -17,7 +19,7 @@ export function normalizeApiEndpoint(input) {
   return `${url.origin}${basePath.endsWith('/v1') ? basePath : `${basePath}/v1`}`;
 }
 
-const maxReferenceSize = 4 * 1024 * 1024;
+const referenceSizeLimit = referenceSizeLimitMB * 1_000_000;
 const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
 const jpegHeader = Buffer.from('ffd8ff', 'hex');
 const gifHeader = /^GIF8[79]a$/;
@@ -31,28 +33,62 @@ export function imageFormat(bytes) {
 }
 
 export async function readReference(file) {
-  const handle = await open(file, 'r');
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error('请选择输入图片');
-    if (info.size > maxReferenceSize) throw new Error('输入图片不能超过 4 MB');
-    const bytes = Buffer.alloc(info.size + 1);
-    let used = 0;
-    while (used < bytes.length) {
-      const { bytesRead } = await handle.read(bytes, used, bytes.length - used, used);
-      if (!bytesRead) break;
-      used += bytesRead;
-    }
-    if (used > maxReferenceSize || (await handle.stat()).size !== used) {
-      throw new Error('参考图已变化，请重新选择');
-    }
-    const image = bytes.subarray(0, used);
-    const format = imageFormat(image);
-    if (!format) throw new Error('请选用 PNG、JPEG、WebP 或 GIF 图片');
-    return { name: path.basename(file), format, bytes: image };
-  } finally {
-    await handle.close();
+  const info = await stat(file);
+  if (!info.isFile()) throw new Error('请选择输入图片');
+  if (info.size >= referenceSizeLimit) {
+    throw new Error(`参考图必须小于 ${referenceSizeLimitMB} MB`);
   }
+  // Keep the original files on disk when a batch shares many large references.
+  const source = await openAsBlob(file);
+  if (source.size !== info.size) throw new Error('参考图已变化，请重新选择');
+  const header = Buffer.from(await source.slice(0, 12).arrayBuffer());
+  const format = imageFormat(header);
+  if (!format) throw new Error('请选用 PNG、JPEG、WebP 或 GIF 图片');
+  const blob = source.slice(0, source.size, `image/${format}`);
+  return { name: path.basename(file), format, blob, modified: info.mtimeMs };
+}
+
+async function loadReference(file) {
+  try {
+    return await readReference(file);
+  } catch (error) {
+    const reason = error.code ? '无法读取文件，请重新选择' : error.message;
+    throw new Error(`${path.basename(file)} · ${reason}`);
+  }
+}
+
+export async function appendReferences(current, files) {
+  const seen = new Set(current.map(item => item.file.toLowerCase()));
+  const additions = [];
+  for (const file of files) {
+    const key = file.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    additions.push(file);
+  }
+  if (current.length + additions.length > referenceCountLimit) {
+    throw new Error(`最多可选 ${referenceCountLimit} 张参考图，还可添加 ${referenceCountLimit - current.length} 张`);
+  }
+  const entries = await Promise.all(additions.map(async file => {
+    const { name, format, blob, modified } = await loadReference(file);
+    return { id: randomUUID(), file, name, format, bytes: blob.size, modified };
+  }));
+  return { images: [...current, ...entries], skipped: files.length - entries.length };
+}
+
+export async function readSelectedReferences(current, ids) {
+  if (!Array.isArray(ids) || !ids.length) throw new Error('请先选择参考图');
+  if (ids.length > referenceCountLimit) throw new Error(`最多可选 ${referenceCountLimit} 张参考图`);
+  if (ids.length !== current.length || current.some((item, index) => item.id !== ids[index])) {
+    throw new Error('参考图列表已变化，请重新选择');
+  }
+  return Promise.all(current.map(async item => {
+    const image = await loadReference(item.file);
+    if (image.modified !== item.modified || image.blob.size !== item.bytes || image.format !== item.format) {
+      throw new Error(`${item.name} 已变化，请移除后重新添加`);
+    }
+    return image;
+  }));
 }
 
 async function responseError(response, operation, apiKey) {
@@ -124,7 +160,15 @@ function decodeImage(bytes) {
   return { bytes, format };
 }
 
-export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000)) {
+function referenceList(reference) {
+  if (Array.isArray(reference)) return reference;
+  return reference ? [reference] : [];
+}
+
+export async function requestImage(job, apiKey, reference, baseUrl = defaultApiEndpoint, signal = AbortSignal.timeout(600_000)) {
+  const images = referenceList(reference);
+  if (job.mode === 'edit' && !images.length) throw new Error('请先选择参考图');
+  if (images.length > referenceCountLimit) throw new Error(`最多可选 ${referenceCountLimit} 张参考图`);
   const fields = {
     model: job.model, prompt: job.prompt, n: 1, quality: job.quality, output_format: job.format,
   };
@@ -132,15 +176,16 @@ export async function requestImage(job, apiKey, image, baseUrl = defaultApiEndpo
   if (job.format !== 'png') fields.output_compression = job.compression;
   const headers = { Authorization: `Bearer ${apiKey}` };
   let body;
-  if (image) {
+  if (images.length) {
     body = new FormData();
     for (const [name, value] of Object.entries(fields)) body.append(name, String(value));
-    body.append('image', new Blob([image.bytes], { type: `image/${image.format}` }), image.name);
+    const field = images.length === 1 ? 'image' : 'image[]';
+    for (const image of images) body.append(field, image.blob, image.name);
   } else {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(fields);
   }
-  const endpoint = image ? 'edits' : 'generations';
+  const endpoint = images.length ? 'edits' : 'generations';
   const response = await fetch(`${normalizeApiEndpoint(baseUrl)}/images/${endpoint}`, {
     method: 'POST', headers, body, signal,
   });
@@ -208,7 +253,9 @@ export function createBatch({ job, apiKey, reference, emit, registerImage, baseU
   return {
     async run() {
       wallStart = performance.now();
-      update('running', `开始${reference ? '图生图' : '文生图'} · ${job.count} 个请求 · 并发 ${job.concurrency}`, { reset: true });
+      const referenceCount = referenceList(reference).length;
+      const mode = referenceCount ? `图生图 · ${referenceCount} 张参考图` : '文生图';
+      update('running', `开始${mode} · ${job.count} 个请求 · 并发 ${job.concurrency}`, { reset: true });
       await Promise.all(Array.from({ length: Math.min(job.count, job.concurrency) }, worker));
       stats.skipped = job.count - next + 1;
       const time = ((performance.now() - wallStart) / 1000).toFixed(1);
